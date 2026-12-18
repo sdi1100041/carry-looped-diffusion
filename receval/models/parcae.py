@@ -3,6 +3,7 @@ import torch
 from pathlib import Path
 from typing import Optional, Union
 from parcae_lm.models.parcae import Parcae, ParcaeConfig
+from parcae_lm.compat import drop_retired_fields
 
 class ModelingParcae(Parcae):
     def __init__(self, config: ParcaeConfig, objective=None, gradient_checkpointing=False) -> None:
@@ -25,6 +26,7 @@ class ModelingParcae(Parcae):
         config_dict.update(kwargs)
         for key in ["_class_name", "init"]:
             config_dict.pop(key, None)
+        drop_retired_fields(config_dict, str(path / "config.json"))
         model = cls(ParcaeConfig(**config_dict))
         weights_path = None
         for name in ["pytorch_model.bin", "model.safetensors", "model.bin"]:
@@ -108,19 +110,9 @@ class ModelingParcae(Parcae):
         n_prelude = len(self.transformer.prelude)
         n_core = len(self.transformer.core_block)
         x = self.initialize_state(input_embeds)
-        # Mirror of Parcae.iterate_forward: depth-attention anchors are per
-        # forward pass. Omitting this would silently run the ablation arms with
-        # depth attention DISABLED at eval time while it was on during training.
-        from parcae_lm.modules.depth_attention import make_depth_state as _mds
-        self._depth_state = _mds(self.config, n_core)
         total_steps = torch.tensor(num_steps)
         for recurrence in range(num_steps):
             x = self.core_block_forward(x, input_embeds, freqs_cis, attention_mask, step=torch.tensor(recurrence), total_steps=total_steps, past_key_values=past_key_values, step_idx_base=n_prelude + recurrence * n_core)
-        # Mirror of Parcae.forward: collapse hyper-connection streams before the
-        # readout. MUST stay in sync with the training forward -- this is a second
-        # hand-written copy of the loop and `from_pretrained` loads with
-        # strict=False, so a divergence here fails silently.
-        x = self.contract_state(x)
         x = self.transformer.C(x)
         coda_base = n_prelude + num_steps * n_core
         coda_ve_offset = n_prelude + n_core

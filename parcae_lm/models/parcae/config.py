@@ -36,34 +36,6 @@ class ParcaeConfig(Config):
     activation_checkpoint_impl: str = "per-iteration"
     tie_embeddings: bool = False
 
-    # --- Architecture ablations (all default OFF => graph byte-identical to upstream) ---
-    # Loop-level hyper-connections. See parcae_lm/modules/hyper_connections.py.
-    # hc_alpha_init = 0.0 reduces the model EXACTLY to the baseline at init.
-    hyper_connections: bool = False
-    hc_n_streams: int = 4
-    hc_res_mode: Literal["diagonal", "sinkhorn", "identity"] = "diagonal"
-    hc_alpha_init: float = 0.0
-    hc_sinkhorn_iterations: int = 20
-    hc_step_conditioning: bool = False
-    # Forbid a negative loop carry (|alpha_res|). False reproduces the
-    # 2026-08-18 panel; True matches what mHC/Hyperloop/Parcae all enforce.
-    hc_res_nonneg: bool = False
-    # Per-stream logit bias that breaks the stream-permutation symmetry.
-    # 0.0 = the degenerate 2026-08-18 behaviour (streams never separate).
-    hc_stream_bias_init: float = 0.0
-    hc_n_freq: int = 8
-    # Depth attention (cross-loop value mixing inside attention). Zero new params.
-    # 'once'     -- anchors captured during loop iteration 0 only, then frozen.
-    #               Anchor count is independent of r, so it is safe under
-    #               Poisson-sampled recurrence and at untrained test-time depth,
-    #               and it keeps torch.compile to a single graph shape.
-    # 'per_loop' -- one anchor set per iteration, capped at da_max_anchors.
-    # 'within'   -- anchors reset every iteration (no cross-loop reuse; control).
-    depth_attention: bool = False
-    da_anchor_policy: Literal["once", "per_loop", "within"] = "once"
-    da_max_anchors: int = 8
-    da_stride: int = 0  # 0 => every core layer within the captured iteration(s)
-    da_uniform: bool = False  # fixed uniform depth weights (Depth-Attention Table 5 control)
     # Model class selection
     model_class_name: Literal["Parcae"] = "Parcae"
     # Internal flag to prevent recursion when creating nested config

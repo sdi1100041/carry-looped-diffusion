@@ -533,7 +533,7 @@ def build_lm_class(base_cls, torch):
             # because the carry happens to be off in this cell of a sweep.
             assert 0.0 <= self.mdm_carry_dropout <= 1.0, mdm_carry_dropout
             # S == 0 is a REAL arm (pure carry: the state is passed straight to
-            # contract_state/C/coda and never advances), so it is allowed on
+            # C/coda and never advances), so it is allowed on
             # CARRIED steps only -- an uncarried step at S=0 would feed raw noise
             # to the readout. Never let 0 be absorbed as "unset" (a truthiness
             # fallback did exactly that and recorded mdm_carry_S: 0 for an S=8 run).
@@ -657,7 +657,6 @@ def build_lm_class(base_cls, torch):
             below for why that construction has to live in here rather than at the
             call site.
             """
-            from parcae_lm.modules.depth_attention import make_depth_state
             # A mode with no state is meaningless (and would silently be the default
             # arm); reject it rather than ignore it.
             assert h_init_mode in (None, "scaled_noise"), h_init_mode
@@ -717,11 +716,6 @@ def build_lm_class(base_cls, torch):
                                / _vn(h_fresh, dim=-1, keepdim=True,
                                      dtype=torch.float32).clamp_min(1e-12))
                         h = h_fresh * _sc.to(h_fresh.dtype)
-                # side channel #2: depth-attention anchors live for ONE forward pass
-                # (parcae.py:303-305). Unset -> depth attention silently DISABLED,
-                # while it was on during training. Both channels must be set here.
-                model._depth_state = make_depth_state(model.config,
-                                                      len(model.transformer.core_block))
                 # Diagnostic only, and NOT free at production shapes (a full fp32
                 # [B, L, d] materialisation plus a .item() sync inside the timed
                 # region), so the caller asks for it on the first batch only. Masked
@@ -734,7 +728,7 @@ def build_lm_class(base_cls, torch):
                     h = model.core_block_forward(h, e, freqs, kpm,
                                                  step=torch.tensor(s, device=ids.device),
                                                  total_steps=total)
-                y = model.transformer.C(model.contract_state(h))
+                y = model.transformer.C(h)
                 # coda value embeddings are keyed n_prelude + n_core + i, NOT
                 # n_prelude + i (parcae.py:234-236) -- an easy silent off-by-4.
                 off = (model.config.n_layers_in_prelude
@@ -1041,7 +1035,7 @@ def build_lm_class(base_cls, torch):
                         # [B, L, recurrent_embedding_dimension], aligned position-wise
                         assert use.shape == (B, L, self.model.config.recurrent_embedding_dimension), (
                             f"carry shape {tuple(use.shape)} != {(B, L, self.model.config.recurrent_embedding_dimension)} "
-                            "(hyper_connections widen the state to 4 dims -- unsupported here)")
+                            "-- the carry must be one vector per position")
                         if self.mdm_carry == "warm_scaled":
                             # CONTROL: same direction, renormalised PER POSITION to the
                             # like-init magnitude. Expected null; isolates "content"
@@ -1300,7 +1294,7 @@ def build_lm_class(base_cls, torch):
             ~7% lower, so it drifts with a batch's padding fraction."""
             hn = h.float().norm(dim=-1)
             if kpm is None or hn.shape != tuple(kpm.shape):
-                return float(hn.mean().item())      # hyper-connected state: no mask
+                return float(hn.mean().item())      # unexpected state rank: no mask
             m = kpm.to(hn.dtype)
             n = float(m.sum().item())
             return float((hn * m).sum().item() / n) if n > 0 else float(hn.mean().item())

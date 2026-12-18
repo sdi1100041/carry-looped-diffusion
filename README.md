@@ -135,6 +135,18 @@ upstream/             base commit and the diff against upstream Parcae
 `eval/run_parcae_eval.py` holds the denoising sampler and the cross-step loop-state carry; there
 is no sampler in `parcae_lm` itself, upstream or here.
 
+### `config.json` lists a few fields the code no longer has
+
+The published `config.json` files were written by the trainer while two architecture-ablation
+directions — loop-level hyper-connections and depth attention — still existed in this codebase.
+Neither is used by any released model: all four have `hyper_connections: false` and
+`depth_attention: false`. The modules have been removed, so those recorded settings
+(`hc_*`, `da_*`) are no longer constructor arguments.
+
+Every loader here calls `parcae_lm.compat.drop_retired_fields()` to drop them. The drop is not
+silently permissive: if a config had either ablation switched **on**, it raises instead of
+quietly building a different architecture.
+
 ## What is not here
 
 - **Weights**: on the Hub, linked above.

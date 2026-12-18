@@ -46,6 +46,8 @@ def from_pretrained(repo_id: str, device="cpu", dtype=None, **kwargs):
     else:
         from parcae_lm.models.gpt.config import GPTConfig as config_cls
 
+    from parcae_lm.compat import drop_retired_fields
+    drop_retired_fields(config_dict, config_path)
     config = config_cls(**config_dict)
 
     model = config.construct_model()

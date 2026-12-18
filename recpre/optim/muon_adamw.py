@@ -106,11 +106,7 @@ def get_muon_param_groups(named_params, adamw_lr=3e-4, adamw_betas=(0.9, 0.95), 
         is_embed = any(x in ln for x in ['wte', 'embedding', 'embed', 'lm_head'])
         is_norm = any(x in ln for x in ['norm', 'ln_', 'bias'])
         # Parcae recurrent params: A_log, B, C, dt_bias - use AdamW for stability
-        # 'hyper'/'_proj' additionally cover the architecture-ablation modules
-        # (loop-level hyper-connections): their matrices are [n*D, 3n]-shaped with
-        # ~12-16 columns, so Newton-Schulz orthogonalisation is meaningless there.
-        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.',
-                                                    'hyper.', 'mix_proj', 'cond_proj'])
+        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.'])
         if p.ndim < 2 or is_embed or is_norm or is_parcae_recurrent:
             adamw_params.append(p)
             if verbose:

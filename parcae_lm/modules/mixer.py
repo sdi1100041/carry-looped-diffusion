@@ -20,45 +20,6 @@ def has_ve(layer_idx: int, n_layer: int) -> bool:
     return layer_idx % 2 == (n_layer - 1) % 2
 
 
-def depth_mix_values(
-    q: Tensor, k: Tensor, v: Tensor, anchors: list, uniform: bool = False
-) -> Tensor:
-    """
-    Depth attention (arXiv:2606.05014): mix VALUE states across depth before the
-    ordinary token-axis attention runs.
-
-    For every (token, kv-group) the current query scores the keys of a set of
-    earlier-depth anchors plus the current layer's own key, softmaxes over the
-    DEPTH axis, and returns the correspondingly weighted mixture of values.
-    Keys are left untouched -- the paper's ablation has value-only 2.2115,
-    key+value 2.2198, key-only 2.2354 vs vanilla 2.2348, i.e. mixing keys
-    destroys the gain.
-
-    Adds no parameters. `uniform=True` replaces the softmax with a flat average,
-    which is the paper's Table-5 control (it already captures ~84% of the gain,
-    so it is the cheap way to test whether adaptivity is doing any work here).
-
-    Shapes: q [B,T,H,hd]; k, v [B,T,Hkv,hd]; anchors is a list of (k_d, v_d)
-    each shaped like k/v. Returns v-like [B,T,Hkv,hd].
-    """
-    if not anchors:
-        return v
-    ks = torch.stack([a[0] for a in anchors] + [k], dim=0)  # [D+1,B,T,Hkv,hd]
-    vs = torch.stack([a[1] for a in anchors] + [v], dim=0)
-    if uniform:
-        return vs.mean(dim=0).to(v.dtype)
-    n_kv = k.shape[2]
-    if q.shape[2] != n_kv:  # GQA: average the query heads inside each kv group
-        B, T, H, hd = q.shape
-        q = q.view(B, T, n_kv, H // n_kv, hd).mean(dim=3)
-    # einsum rather than (p.unsqueeze(-1) * vs).sum(0): the latter materialises
-    # a [D+1,B,T,Hkv,hd] product per site (~0.6 GB at 370M shapes) and saves it
-    # for backward. Softmax in fp32 for stability.
-    logits = torch.einsum("dbthc,bthc->dbth", ks.float(), q.float()) * (q.shape[-1] ** -0.5)
-    probs = torch.softmax(logits, dim=0).to(vs.dtype)
-    return torch.einsum("dbth,dbthc->bthc", probs, vs)
-
-
 class CausalSelfAttention(torch.nn.Module):
     def __init__(self, config: "AnyConfig", layer_id: int) -> None:
         super().__init__()
@@ -117,16 +78,6 @@ class CausalSelfAttention(torch.nn.Module):
             q, k = apply_rotary_emb_complex_like(q, k, freqs_cis=freqs_cis)
         if self.config.qk_norm:
             q, k = norm(q), norm(k)
-
-        # --- depth attention -------------------------------------------------
-        # Applied on the SAME q/k that token attention will use, i.e. after RoPE
-        # and after qk_norm. (The reference implementation norms before RoPE;
-        # using a different q/k space here than the one the anchors were stored
-        # in would make the depth logits meaningless.)
-        depth = kwargs.get("depth_anchors")
-        if depth is not None:
-            v = depth_mix_values(q, k, v, depth.anchors, uniform=depth.uniform)
-            depth.maybe_capture(self.layer_id, k, v)
 
         window_size = kwargs.get("window_size", (-1, -1))
         kv_cache = kwargs.get("kv_cache")

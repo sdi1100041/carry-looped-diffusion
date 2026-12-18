@@ -3,9 +3,24 @@
 # Base: sandyresearch/parcae @ 6e4519556e5a9d444793c56aa9fd9ac2965f097b
 # Generated: 2026-12-18
 #
-# Modifications to tracked upstream files. New files we added (the masked-diffusion
-# objective, the loop modules, eval/) are not in this diff -- they are new, not changes.
+# Modifications to tracked upstream SOURCE files. Excludes README.md and .gitignore,
+# which this release replaces wholesale (upstream's README is kept alongside this
+# file). New files we added -- the masked-diffusion objective, eval/ -- are not in
+# this diff either: they are new, not changes.
 
+diff --git a/parcae_lm/__init__.py b/parcae_lm/__init__.py
+index 05a65d9..aba1464 100644
+--- a/parcae_lm/__init__.py
++++ b/parcae_lm/__init__.py
+@@ -46,6 +46,8 @@ def from_pretrained(repo_id: str, device="cpu", dtype=None, **kwargs):
+     else:
+         from parcae_lm.models.gpt.config import GPTConfig as config_cls
+ 
++    from parcae_lm.compat import drop_retired_fields
++    drop_retired_fields(config_dict, config_path)
+     config = config_cls(**config_dict)
+ 
+     model = config.construct_model()
 diff --git a/parcae_lm/attention_backends/flash_attention.py b/parcae_lm/attention_backends/flash_attention.py
 index 82464e0..85f079f 100644
 --- a/parcae_lm/attention_backends/flash_attention.py
@@ -272,7 +287,7 @@ index 33ee787..fd966a7 100644
              else:
                  if self.config.tie_embeddings:
 diff --git a/parcae_lm/models/parcae/config.py b/parcae_lm/models/parcae/config.py
-index 8701866..8ef3638 100644
+index 8701866..21b4a22 100644
 --- a/parcae_lm/models/parcae/config.py
 +++ b/parcae_lm/models/parcae/config.py
 @@ -19,6 +19,9 @@ class ParcaeConfig(Config):
@@ -285,43 +300,15 @@ index 8701866..8ef3638 100644
      prelude_norm: bool = False
      # Sampling
      sampling_scheme: str = "poisson-truncated-full"
-@@ -32,6 +35,35 @@ class ParcaeConfig(Config):
+@@ -32,6 +35,7 @@ class ParcaeConfig(Config):
      qk_norm: bool = False
      activation_checkpoint_impl: str = "per-iteration"
      tie_embeddings: bool = False
 +
-+    # --- Architecture ablations (all default OFF => graph byte-identical to upstream) ---
-+    # Loop-level hyper-connections. See parcae_lm/modules/hyper_connections.py.
-+    # hc_alpha_init = 0.0 reduces the model EXACTLY to the baseline at init.
-+    hyper_connections: bool = False
-+    hc_n_streams: int = 4
-+    hc_res_mode: Literal["diagonal", "sinkhorn", "identity"] = "diagonal"
-+    hc_alpha_init: float = 0.0
-+    hc_sinkhorn_iterations: int = 20
-+    hc_step_conditioning: bool = False
-+    # Forbid a negative loop carry (|alpha_res|). False reproduces the
-+    # 2026-08-18 panel; True matches what mHC/Hyperloop/Parcae all enforce.
-+    hc_res_nonneg: bool = False
-+    # Per-stream logit bias that breaks the stream-permutation symmetry.
-+    # 0.0 = the degenerate 2026-08-18 behaviour (streams never separate).
-+    hc_stream_bias_init: float = 0.0
-+    hc_n_freq: int = 8
-+    # Depth attention (cross-loop value mixing inside attention). Zero new params.
-+    # 'once'     -- anchors captured during loop iteration 0 only, then frozen.
-+    #               Anchor count is independent of r, so it is safe under
-+    #               Poisson-sampled recurrence and at untrained test-time depth,
-+    #               and it keeps torch.compile to a single graph shape.
-+    # 'per_loop' -- one anchor set per iteration, capped at da_max_anchors.
-+    # 'within'   -- anchors reset every iteration (no cross-loop reuse; control).
-+    depth_attention: bool = False
-+    da_anchor_policy: Literal["once", "per_loop", "within"] = "once"
-+    da_max_anchors: int = 8
-+    da_stride: int = 0  # 0 => every core layer within the captured iteration(s)
-+    da_uniform: bool = False  # fixed uniform depth weights (Depth-Attention Table 5 control)
      # Model class selection
      model_class_name: Literal["Parcae"] = "Parcae"
      # Internal flag to prevent recursion when creating nested config
-@@ -73,13 +105,20 @@ class ParcaeConfig(Config):
+@@ -73,13 +77,20 @@ class ParcaeConfig(Config):
              f"recurrent_embedding_dimension ({self.recurrent_embedding_dimension}) must be divisible by "
              f"recurrent_num_attention_heads ({recurrent_num_heads})"
          )
@@ -344,15 +331,12 @@ index 8701866..8ef3638 100644
          )
          
 diff --git a/parcae_lm/models/parcae/parcae.py b/parcae_lm/models/parcae/parcae.py
-index e84aca2..6051f34 100644
+index e84aca2..b12a40d 100644
 --- a/parcae_lm/models/parcae/parcae.py
 +++ b/parcae_lm/models/parcae/parcae.py
-@@ -12,7 +12,22 @@ from parcae_lm.models.parcae.config import ParcaeConfig
- from parcae_lm.ops import LinearCrossEntropyLoss
+@@ -13,6 +13,18 @@ from parcae_lm.ops import LinearCrossEntropyLoss
  from parcae_lm.modules.utils import precompute_freqs_cis
  from parcae_lm.modules.injection import _get_injection_method
-+from parcae_lm.modules.hyper_connections import LoopHyperConnection
-+from parcae_lm.modules.depth_attention import make_depth_state
  from parcae_lm.modules.mixer import has_ve
 +from parcae_lm.modules.time_cond import TimestepEmbedding
 +
@@ -360,9 +344,8 @@ index e84aca2..6051f34 100644
 +def _broadcast_depth_mask(active_mask: Tensor, x: Tensor, per_token: bool) -> Tensor:
 +    """
 +    Shape a per-sequence [B] or per-token [B, T] recurrence mask so it broadcasts
-+    against the loop state. The state is [B, T, D] normally but [B, T, n, D] with
-+    hyper-connections, so the number of trailing singleton dims is derived from
-+    `x` rather than hard-coded.
++    against the loop state ([B, T, D]); the number of trailing singleton dims is
++    derived from `x` rather than hard-coded.
 +    """
 +    lead = 2 if per_token else 1
 +    return active_mask.view(*active_mask.shape[:lead], *([1] * (x.dim() - lead)))
@@ -370,25 +353,7 @@ index e84aca2..6051f34 100644
  
  class Parcae(torch.nn.Module):
      _default_objective = {"ignore_index": -100, "z_regularization": 0.0}
-@@ -62,15 +77,41 @@ class Parcae(torch.nn.Module):
-         )
-         if config.prelude_norm:
-             transformer_dict["ln_prelude"] = config.Norm(config.n_embd, eps=config.norm_eps)
-+        # Loop-level hyper-connections (architecture ablation; OFF by default).
-+        # Named 'hyper' so recpre/optim/muon_adamw.py routes its params to AdamW.
-+        if getattr(config, "hyper_connections", False):
-+            transformer_dict["hyper"] = LoopHyperConnection(
-+                n_streams=config.hc_n_streams,
-+                dim=config.recurrent_embedding_dimension,
-+                res_mode=config.hc_res_mode,
-+                alpha_init=config.hc_alpha_init,
-+                sinkhorn_iterations=config.hc_sinkhorn_iterations,
-+                step_conditioning=config.hc_step_conditioning,
-+                res_nonneg=getattr(config, "hc_res_nonneg", False),
-+                stream_bias_init=getattr(config, "hc_stream_bias_init", 0.0),
-+                n_freq=config.hc_n_freq,
-+            )
-         self.transformer = torch.nn.ModuleDict(transformer_dict)
+@@ -66,11 +78,23 @@ class Parcae(torch.nn.Module):
  
          head_dim = config.n_embd // config.num_attention_heads
          kv_dim = config.num_key_value_heads * head_dim
@@ -414,7 +379,7 @@ index e84aca2..6051f34 100644
  
          self.emb_scale = config.init.embedding_scale
          if config.use_fused_head == "cce":
-@@ -135,6 +176,8 @@ class Parcae(torch.nn.Module):
+@@ -135,6 +159,8 @@ class Parcae(torch.nn.Module):
      def reset_parameters(self) -> None:
          self.config.init.apply(self.transformer.wte, "embedding")
          self.config.init.apply(self.transformer.ln_f, "normalization")
@@ -423,7 +388,7 @@ index e84aca2..6051f34 100644
      
      def forward(
          self,
-@@ -144,6 +187,7 @@ class Parcae(torch.nn.Module):
+@@ -144,6 +170,7 @@ class Parcae(torch.nn.Module):
          labels: Optional[torch.Tensor] = None,
          return_logits: bool = False,
          num_steps_pair: Optional[torch.Tensor] = None,
@@ -431,7 +396,7 @@ index e84aca2..6051f34 100644
      ) -> dict[str, Optional[torch.Tensor]]:
          if self.config.randomize_positions_from is not None and self.training:
              position_ids = torch.sort(  # need to fork rng for distributed
-@@ -158,7 +202,19 @@ class Parcae(torch.nn.Module):
+@@ -158,7 +185,19 @@ class Parcae(torch.nn.Module):
          input_embeds = self.transformer.wte(input_ids)
          if self.emb_scale != 1:
              input_embeds = input_embeds * self.emb_scale
@@ -452,29 +417,15 @@ index e84aca2..6051f34 100644
          self._current_input_ids = input_ids
  
          for i, block in enumerate(self.transformer.prelude):
-@@ -174,6 +230,9 @@ class Parcae(torch.nn.Module):
-             attention_mask,
-             num_steps_pair,
-         )
-+        # Collapse the n hyper-connection streams (mean, as in HC/mHC/Hyperloop)
-+        # before the readout projection. No-op when hyper-connections are off.
-+        x = self.contract_state(x)
-         x_rec_output = x
- 
-         x = self.transformer.C(x)
-@@ -244,6 +303,11 @@ class Parcae(torch.nn.Module):
+@@ -244,7 +283,6 @@ class Parcae(torch.nn.Module):
      @torch._dynamo.disable(recursive=False)  # type: ignore
      def iterate_forward(self, input_embeds, freqs_cis, mask, num_steps_pair: Optional[torch.Tensor] = None):
          x = self.initialize_state(input_embeds)
-+        # Depth-attention anchors live for one forward pass. Created here (and
-+        # mirrored in receval's forward_for_generation) and carried on `self`
-+        # like `_current_input_ids`, so the signatures that the activation
-+        # checkpoint wrapper and receval both call stay unchanged.
-+        self._depth_state = make_depth_state(self.config, len(self.transformer.core_block))
- 
+-
          if self.recurrent_iteration_method in ["per-batch"]:
              if num_steps_pair is None:
-@@ -339,7 +403,7 @@ class Parcae(torch.nn.Module):
+                 num_steps_no_grad, num_steps_with_grad = self.randomized_iteration_sampler()  # type: ignore
+@@ -339,7 +377,7 @@ class Parcae(torch.nn.Module):
                          active_mask = (step < n_per_sample)  # [batch_size] or [batch_size, seq_len]
                          step_t = torch.tensor(step, device=input_embeds.device)
                          x_new = self.update_recurrent_state(xk, input_embeds, freqs_cis, mask, step_t, total_steps)
@@ -483,7 +434,7 @@ index e84aca2..6051f34 100644
                          x = torch.where(mask_expanded, x_new, x)
  
                  for step in range(num_steps_with_grad_int):
-@@ -352,16 +416,30 @@ class Parcae(torch.nn.Module):
+@@ -352,11 +390,15 @@ class Parcae(torch.nn.Module):
                          )
                      else:
                          x_new = self.update_recurrent_state(xk, input_embeds, freqs_cis, mask, step_t, total_steps)
@@ -493,120 +444,26 @@ index e84aca2..6051f34 100644
          else:
              raise ValueError(f"Invalid recurrent iteration method: {self.recurrent_iteration_method}")
  
--        return x, num_steps_no_grad, num_steps_with_grad, xk.detach()
 +        # `xk` (the second-to-last loop state) is only consumed by monitor_module,
 +        # which compares it against the CONTRACTED state, so collapse it here too.
 +        # Leaving it expanded makes `x_rec - xk` try to broadcast [B,T,D] against
 +        # [B,T,n,D] and dies inside the compiled telemetry graph.
-+        return x, num_steps_no_grad, num_steps_with_grad, self.contract_state(xk).detach()
+         return x, num_steps_no_grad, num_steps_with_grad, xk.detach()
      
      def core_block_forward(
-         self, x, input_embeds, freqs_cis, mask, step: Tensor, total_steps: Tensor, **kwargs
-     ):
-+        # --- hyper-connections: read the n streams down to one ---------------
-+        # Parcae's diagonal injection is applied AFTER the read and is left
-+        # untouched, so the spectral constraint the stability result rests on
-+        # still governs the input path.
-+        hc = self.transformer["hyper"] if "hyper" in self.transformer else None
-+        hc_coeffs = None
-+        if hc is not None:
-+            x_state = x
-+            x, hc_coeffs = hc.read(x, step, total_steps)
-+
-         x = self.transformer.adapter(x,input_embeds)
- 
-         if not self.training:
-@@ -376,6 +454,9 @@ class Parcae(torch.nn.Module):
-             ve_idx = str(core_ve_offset + layer_idx)
-             ve = self.value_embeds[ve_idx](self._current_input_ids) if ve_idx in self.value_embeds else None
-             block_kwargs = {"ve": ve}
-+            depth_state = getattr(self, "_depth_state", None)
-+            if depth_state is not None:
-+                block_kwargs["depth_anchors"] = depth_state
-             if past_key_values is not None:
-                 block_kwargs["past_key_values"] = past_key_values
-                 block_kwargs["step_idx"] = torch.tensor(step_idx_base + layer_idx, dtype=torch.long)
-@@ -383,6 +464,10 @@ class Parcae(torch.nn.Module):
+@@ -383,6 +425,7 @@ class Parcae(torch.nn.Module):
                  x = self.config.checkpoint(block, x, freqs_cis, mask, **block_kwargs)
              else:
                  x = block(x, freqs_cis, mask, **block_kwargs)
 +
-+        # --- hyper-connections: write the loop output back into the n streams -
-+        if hc is not None:
-+            x = hc.write(x_state, x, hc_coeffs)
          return x
  
      @torch._dynamo.disable(recursive=False)  # type: ignore
-@@ -553,6 +638,18 @@ class Parcae(torch.nn.Module):
-             x = torch.randn(tuple(shape), device=input_embeds.device, dtype=input_embeds.dtype)
-             std, mean = torch.std_mean(x, dim=-1, keepdim=True)
-             x = (x - mean) / (std + 1e-8)
-+        # Hyper-connections widen the loop-carried state to n streams. The draw
-+        # above is unchanged (same shape, same RNG consumption as the baseline)
-+        # and is then REPLICATED, so every stream starts identical -- which is
-+        # what makes the alpha=0 reduction to the baseline exact.
-+        if getattr(self.config, "hyper_connections", False):
-+            x = LoopHyperConnection.expand(x, self.config.hc_n_streams)
-+        return x
-+
-+    def contract_state(self, x: Tensor) -> Tensor:
-+        """Collapse the expanded loop state back to [B, T, D] before `C`. No-op when HC is off."""
-+        if getattr(self.config, "hyper_connections", False) and x.dim() == 4:
-+            return LoopHyperConnection.contract(x)
-         return x
- 
-     @torch.no_grad()
 diff --git a/parcae_lm/modules/mixer.py b/parcae_lm/modules/mixer.py
-index 215d508..8487238 100644
+index 215d508..d6da931 100644
 --- a/parcae_lm/modules/mixer.py
 +++ b/parcae_lm/modules/mixer.py
-@@ -20,6 +20,45 @@ def has_ve(layer_idx: int, n_layer: int) -> bool:
-     return layer_idx % 2 == (n_layer - 1) % 2
- 
- 
-+def depth_mix_values(
-+    q: Tensor, k: Tensor, v: Tensor, anchors: list, uniform: bool = False
-+) -> Tensor:
-+    """
-+    Depth attention (arXiv:2606.05014): mix VALUE states across depth before the
-+    ordinary token-axis attention runs.
-+
-+    For every (token, kv-group) the current query scores the keys of a set of
-+    earlier-depth anchors plus the current layer's own key, softmaxes over the
-+    DEPTH axis, and returns the correspondingly weighted mixture of values.
-+    Keys are left untouched -- the paper's ablation has value-only 2.2115,
-+    key+value 2.2198, key-only 2.2354 vs vanilla 2.2348, i.e. mixing keys
-+    destroys the gain.
-+
-+    Adds no parameters. `uniform=True` replaces the softmax with a flat average,
-+    which is the paper's Table-5 control (it already captures ~84% of the gain,
-+    so it is the cheap way to test whether adaptivity is doing any work here).
-+
-+    Shapes: q [B,T,H,hd]; k, v [B,T,Hkv,hd]; anchors is a list of (k_d, v_d)
-+    each shaped like k/v. Returns v-like [B,T,Hkv,hd].
-+    """
-+    if not anchors:
-+        return v
-+    ks = torch.stack([a[0] for a in anchors] + [k], dim=0)  # [D+1,B,T,Hkv,hd]
-+    vs = torch.stack([a[1] for a in anchors] + [v], dim=0)
-+    if uniform:
-+        return vs.mean(dim=0).to(v.dtype)
-+    n_kv = k.shape[2]
-+    if q.shape[2] != n_kv:  # GQA: average the query heads inside each kv group
-+        B, T, H, hd = q.shape
-+        q = q.view(B, T, n_kv, H // n_kv, hd).mean(dim=3)
-+    # einsum rather than (p.unsqueeze(-1) * vs).sum(0): the latter materialises
-+    # a [D+1,B,T,Hkv,hd] product per site (~0.6 GB at 370M shapes) and saves it
-+    # for backward. Softmax in fp32 for stability.
-+    logits = torch.einsum("dbthc,bthc->dbth", ks.float(), q.float()) * (q.shape[-1] ** -0.5)
-+    probs = torch.softmax(logits, dim=0).to(vs.dtype)
-+    return torch.einsum("dbth,dbthc->bthc", probs, vs)
-+
-+
- class CausalSelfAttention(torch.nn.Module):
-     def __init__(self, config: "AnyConfig", layer_id: int) -> None:
-         super().__init__()
-@@ -43,7 +82,7 @@ class CausalSelfAttention(torch.nn.Module):
+@@ -43,7 +43,7 @@ class CausalSelfAttention(torch.nn.Module):
          self.ve_gate_channels = 32
          self.ve_gate = (
              torch.nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False)
@@ -615,24 +472,7 @@ index 215d508..8487238 100644
          )
          self.monitoring = False
          self.latest_metrics = {}
-@@ -79,6 +118,16 @@ class CausalSelfAttention(torch.nn.Module):
-         if self.config.qk_norm:
-             q, k = norm(q), norm(k)
- 
-+        # --- depth attention -------------------------------------------------
-+        # Applied on the SAME q/k that token attention will use, i.e. after RoPE
-+        # and after qk_norm. (The reference implementation norms before RoPE;
-+        # using a different q/k space here than the one the anchors were stored
-+        # in would make the depth logits meaningless.)
-+        depth = kwargs.get("depth_anchors")
-+        if depth is not None:
-+            v = depth_mix_values(q, k, v, depth.anchors, uniform=depth.uniform)
-+            depth.maybe_capture(self.layer_id, k, v)
-+
-         window_size = kwargs.get("window_size", (-1, -1))
-         kv_cache = kwargs.get("kv_cache")
-         past_key_values = kwargs.get("past_key_values")
-@@ -86,12 +135,14 @@ class CausalSelfAttention(torch.nn.Module):
+@@ -86,12 +86,14 @@ class CausalSelfAttention(torch.nn.Module):
  
          if kv_cache is not None:
              k_cache, v_cache = kv_cache.get_layer_cache(self.layer_id)
@@ -648,7 +488,7 @@ index 215d508..8487238 100644
              )
              if self.layer_id == kv_cache.n_layers - 1:
                  kv_cache.advance(T)
-@@ -102,9 +153,12 @@ class CausalSelfAttention(torch.nn.Module):
+@@ -102,9 +104,12 @@ class CausalSelfAttention(torch.nn.Module):
              k_cached, v_cached = past_key_values.update(k_for_cache, v_for_cache, step_idx)
              k_full = k_cached.transpose(1, 2)
              v_full = v_cached.transpose(1, 2)
@@ -713,29 +553,25 @@ index 1007ef6..ac51b52 100644
 +        return self.proj(self.nonlin(self.fc_1(x)) * self.fc_2(x))
 \ No newline at end of file
 diff --git a/receval/models/parcae.py b/receval/models/parcae.py
-index 7c10f3b..3e8bb6c 100644
+index 7c10f3b..7d53450 100644
 --- a/receval/models/parcae.py
 +++ b/receval/models/parcae.py
-@@ -108,9 +108,19 @@ class ModelingParcae(Parcae):
-         n_prelude = len(self.transformer.prelude)
-         n_core = len(self.transformer.core_block)
-         x = self.initialize_state(input_embeds)
-+        # Mirror of Parcae.iterate_forward: depth-attention anchors are per
-+        # forward pass. Omitting this would silently run the ablation arms with
-+        # depth attention DISABLED at eval time while it was on during training.
-+        from parcae_lm.modules.depth_attention import make_depth_state as _mds
-+        self._depth_state = _mds(self.config, n_core)
-         total_steps = torch.tensor(num_steps)
-         for recurrence in range(num_steps):
-             x = self.core_block_forward(x, input_embeds, freqs_cis, attention_mask, step=torch.tensor(recurrence), total_steps=total_steps, past_key_values=past_key_values, step_idx_base=n_prelude + recurrence * n_core)
-+        # Mirror of Parcae.forward: collapse hyper-connection streams before the
-+        # readout. MUST stay in sync with the training forward -- this is a second
-+        # hand-written copy of the loop and `from_pretrained` loads with
-+        # strict=False, so a divergence here fails silently.
-+        x = self.contract_state(x)
-         x = self.transformer.C(x)
-         coda_base = n_prelude + num_steps * n_core
-         coda_ve_offset = n_prelude + n_core
+@@ -3,6 +3,7 @@ import torch
+ from pathlib import Path
+ from typing import Optional, Union
+ from parcae_lm.models.parcae import Parcae, ParcaeConfig
++from parcae_lm.compat import drop_retired_fields
+ 
+ class ModelingParcae(Parcae):
+     def __init__(self, config: ParcaeConfig, objective=None, gradient_checkpointing=False) -> None:
+@@ -25,6 +26,7 @@ class ModelingParcae(Parcae):
+         config_dict.update(kwargs)
+         for key in ["_class_name", "init"]:
+             config_dict.pop(key, None)
++        drop_retired_fields(config_dict, str(path / "config.json"))
+         model = cls(ParcaeConfig(**config_dict))
+         weights_path = None
+         for name in ["pytorch_model.bin", "model.safetensors", "model.bin"]:
 diff --git a/recpre/data_loading_utils.py b/recpre/data_loading_utils.py
 index dbec712..a7958f0 100644
 --- a/recpre/data_loading_utils.py
@@ -915,23 +751,6 @@ index 03785cb..d893a40 100644
      elif "H100" in device_name:
          # data from https://www.nvidia.com/en-us/data-center/h100/
          # NOTE: Specifications are one-half lower without sparsity.
-diff --git a/recpre/optim/muon_adamw.py b/recpre/optim/muon_adamw.py
-index fb2cd5d..bf40b52 100644
---- a/recpre/optim/muon_adamw.py
-+++ b/recpre/optim/muon_adamw.py
-@@ -106,7 +106,11 @@ def get_muon_param_groups(named_params, adamw_lr=3e-4, adamw_betas=(0.9, 0.95),
-         is_embed = any(x in ln for x in ['wte', 'embedding', 'embed', 'lm_head'])
-         is_norm = any(x in ln for x in ['norm', 'ln_', 'bias'])
-         # Parcae recurrent params: A_log, B, C, dt_bias - use AdamW for stability
--        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.'])
-+        # 'hyper'/'_proj' additionally cover the architecture-ablation modules
-+        # (loop-level hyper-connections): their matrices are [n*D, 3n]-shaped with
-+        # ~12-16 columns, so Newton-Schulz orthogonalisation is meaningless there.
-+        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.',
-+                                                    'hyper.', 'mix_proj', 'cond_proj'])
-         if p.ndim < 2 or is_embed or is_norm or is_parcae_recurrent:
-             adamw_params.append(p)
-             if verbose:
 diff --git a/recpre/settings.py b/recpre/settings.py
 index ec0ec6c..256616f 100644
 --- a/recpre/settings.py

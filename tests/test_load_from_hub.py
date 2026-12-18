@@ -7,6 +7,7 @@ Downloads ~21 GB. Each model is freed before the next is loaded, so peak RAM is 
 import gc, json, sys
 import torch
 from huggingface_hub import hf_hub_download
+from parcae_lm.compat import drop_retired_fields
 
 ORG = "carry-looped-diffusion"
 MODELS = [
@@ -26,6 +27,7 @@ for name, is_scmdm in MODELS:
         from parcae_lm.models.parcae.config import ParcaeConfig as C
     else:
         from parcae_lm.models.gpt.config import GPTConfig as C
+    drop_retired_fields(cfg, f"{repo}/config.json")
     config = C(**cfg)
 
     # These are DIFFUSION models. A config built by name instead defaults causal=True,

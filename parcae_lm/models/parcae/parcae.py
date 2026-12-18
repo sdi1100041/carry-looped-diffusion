@@ -12,8 +12,6 @@ from parcae_lm.models.parcae.config import ParcaeConfig
 from parcae_lm.ops import LinearCrossEntropyLoss
 from parcae_lm.modules.utils import precompute_freqs_cis
 from parcae_lm.modules.injection import _get_injection_method
-from parcae_lm.modules.hyper_connections import LoopHyperConnection
-from parcae_lm.modules.depth_attention import make_depth_state
 from parcae_lm.modules.mixer import has_ve
 from parcae_lm.modules.time_cond import TimestepEmbedding
 
@@ -21,9 +19,8 @@ from parcae_lm.modules.time_cond import TimestepEmbedding
 def _broadcast_depth_mask(active_mask: Tensor, x: Tensor, per_token: bool) -> Tensor:
     """
     Shape a per-sequence [B] or per-token [B, T] recurrence mask so it broadcasts
-    against the loop state. The state is [B, T, D] normally but [B, T, n, D] with
-    hyper-connections, so the number of trailing singleton dims is derived from
-    `x` rather than hard-coded.
+    against the loop state ([B, T, D]); the number of trailing singleton dims is
+    derived from `x` rather than hard-coded.
     """
     lead = 2 if per_token else 1
     return active_mask.view(*active_mask.shape[:lead], *([1] * (x.dim() - lead)))
@@ -77,20 +74,6 @@ class Parcae(torch.nn.Module):
         )
         if config.prelude_norm:
             transformer_dict["ln_prelude"] = config.Norm(config.n_embd, eps=config.norm_eps)
-        # Loop-level hyper-connections (architecture ablation; OFF by default).
-        # Named 'hyper' so recpre/optim/muon_adamw.py routes its params to AdamW.
-        if getattr(config, "hyper_connections", False):
-            transformer_dict["hyper"] = LoopHyperConnection(
-                n_streams=config.hc_n_streams,
-                dim=config.recurrent_embedding_dimension,
-                res_mode=config.hc_res_mode,
-                alpha_init=config.hc_alpha_init,
-                sinkhorn_iterations=config.hc_sinkhorn_iterations,
-                step_conditioning=config.hc_step_conditioning,
-                res_nonneg=getattr(config, "hc_res_nonneg", False),
-                stream_bias_init=getattr(config, "hc_stream_bias_init", 0.0),
-                n_freq=config.hc_n_freq,
-            )
         self.transformer = torch.nn.ModuleDict(transformer_dict)
 
         head_dim = config.n_embd // config.num_attention_heads
@@ -230,9 +213,6 @@ class Parcae(torch.nn.Module):
             attention_mask,
             num_steps_pair,
         )
-        # Collapse the n hyper-connection streams (mean, as in HC/mHC/Hyperloop)
-        # before the readout projection. No-op when hyper-connections are off.
-        x = self.contract_state(x)
         x_rec_output = x
 
         x = self.transformer.C(x)
@@ -303,12 +283,6 @@ class Parcae(torch.nn.Module):
     @torch._dynamo.disable(recursive=False)  # type: ignore
     def iterate_forward(self, input_embeds, freqs_cis, mask, num_steps_pair: Optional[torch.Tensor] = None):
         x = self.initialize_state(input_embeds)
-        # Depth-attention anchors live for one forward pass. Created here (and
-        # mirrored in receval's forward_for_generation) and carried on `self`
-        # like `_current_input_ids`, so the signatures that the activation
-        # checkpoint wrapper and receval both call stay unchanged.
-        self._depth_state = make_depth_state(self.config, len(self.transformer.core_block))
-
         if self.recurrent_iteration_method in ["per-batch"]:
             if num_steps_pair is None:
                 num_steps_no_grad, num_steps_with_grad = self.randomized_iteration_sampler()  # type: ignore
@@ -425,21 +399,11 @@ class Parcae(torch.nn.Module):
         # which compares it against the CONTRACTED state, so collapse it here too.
         # Leaving it expanded makes `x_rec - xk` try to broadcast [B,T,D] against
         # [B,T,n,D] and dies inside the compiled telemetry graph.
-        return x, num_steps_no_grad, num_steps_with_grad, self.contract_state(xk).detach()
+        return x, num_steps_no_grad, num_steps_with_grad, xk.detach()
     
     def core_block_forward(
         self, x, input_embeds, freqs_cis, mask, step: Tensor, total_steps: Tensor, **kwargs
     ):
-        # --- hyper-connections: read the n streams down to one ---------------
-        # Parcae's diagonal injection is applied AFTER the read and is left
-        # untouched, so the spectral constraint the stability result rests on
-        # still governs the input path.
-        hc = self.transformer["hyper"] if "hyper" in self.transformer else None
-        hc_coeffs = None
-        if hc is not None:
-            x_state = x
-            x, hc_coeffs = hc.read(x, step, total_steps)
-
         x = self.transformer.adapter(x,input_embeds)
 
         if not self.training:
@@ -454,9 +418,6 @@ class Parcae(torch.nn.Module):
             ve_idx = str(core_ve_offset + layer_idx)
             ve = self.value_embeds[ve_idx](self._current_input_ids) if ve_idx in self.value_embeds else None
             block_kwargs = {"ve": ve}
-            depth_state = getattr(self, "_depth_state", None)
-            if depth_state is not None:
-                block_kwargs["depth_anchors"] = depth_state
             if past_key_values is not None:
                 block_kwargs["past_key_values"] = past_key_values
                 block_kwargs["step_idx"] = torch.tensor(step_idx_base + layer_idx, dtype=torch.long)
@@ -465,9 +426,6 @@ class Parcae(torch.nn.Module):
             else:
                 x = block(x, freqs_cis, mask, **block_kwargs)
 
-        # --- hyper-connections: write the loop output back into the n streams -
-        if hc is not None:
-            x = hc.write(x_state, x, hc_coeffs)
         return x
 
     @torch._dynamo.disable(recursive=False)  # type: ignore
@@ -638,18 +596,6 @@ class Parcae(torch.nn.Module):
             x = torch.randn(tuple(shape), device=input_embeds.device, dtype=input_embeds.dtype)
             std, mean = torch.std_mean(x, dim=-1, keepdim=True)
             x = (x - mean) / (std + 1e-8)
-        # Hyper-connections widen the loop-carried state to n streams. The draw
-        # above is unchanged (same shape, same RNG consumption as the baseline)
-        # and is then REPLICATED, so every stream starts identical -- which is
-        # what makes the alpha=0 reduction to the baseline exact.
-        if getattr(self.config, "hyper_connections", False):
-            x = LoopHyperConnection.expand(x, self.config.hc_n_streams)
-        return x
-
-    def contract_state(self, x: Tensor) -> Tensor:
-        """Collapse the expanded loop state back to [B, T, D] before `C`. No-op when HC is off."""
-        if getattr(self.config, "hyper_connections", False) and x.dim() == 4:
-            return LoopHyperConnection.contract(x)
         return x
 
     @torch.no_grad()
