@@ -1,0 +1,1211 @@
+# Changes to upstream Parcae
+#
+# Base: sandyresearch/parcae @ 6e4519556e5a9d444793c56aa9fd9ac2965f097b
+# Generated: 2026-12-18
+#
+# Modifications to tracked upstream files. New files we added (the masked-diffusion
+# objective, the loop modules, eval/) are not in this diff -- they are new, not changes.
+
+diff --git a/parcae_lm/attention_backends/flash_attention.py b/parcae_lm/attention_backends/flash_attention.py
+index 82464e0..85f079f 100644
+--- a/parcae_lm/attention_backends/flash_attention.py
++++ b/parcae_lm/attention_backends/flash_attention.py
+@@ -59,15 +59,58 @@ def _use_fa3():
+ # =============================================================================
+ # SDPA helpers
+ # =============================================================================
+-def _sdpa_attention(q, k, v, window_size, enable_gqa):
++def _sdpa_attention(q, k, v, window_size, enable_gqa, key_padding_mask=None, causal=True):
+     """
+     SDPA attention with sliding window support.
+     q, k, v are (B, H, T, D) format.
++    key_padding_mask: optional bool (B, Tk), True = real token, False = padding.
++    Enables left-padded batched inference; padded KEYS are excluded everywhere.
++    Padded query rows keep their own (diagonal) position open so no attention row
++    is fully masked (avoids NaN); their outputs are garbage but, since padding is
++    masked as keys, they can never contaminate real positions.
++    causal=False gives full bidirectional attention (masked-diffusion LMs).
+     """
++    if enable_gqa and key_padding_mask is not None:
++        # GQA + an explicit mask: the flash kernel takes no mask and the mem-efficient kernel
++        # rejects unequal head counts, so SDPA would fall back to the fp32 math kernel (~2 fp32
++        # B x H x Tq x Tk score tensors: ~66 GiB at 128 x 2048 for gpt-smollm-360m evals).
++        # Expanding K/V exactly as enable_gqa does (repeat_interleave over heads) is the same
++        # attention and keeps mem-efficient eligible. Never taken when kv heads == heads.
++        n_rep = q.size(1) // k.size(1)
++        k = k.repeat_interleave(n_rep, dim=1)
++        v = v.repeat_interleave(n_rep, dim=1)
++        enable_gqa = False
++
+     Tq = q.size(2)
+     Tk = k.size(2)
+     window = window_size[0]
+ 
++    if not causal:
++        assert window < 0, "sliding window not supported for bidirectional attention"
++        attn_mask = None
++        if key_padding_mask is not None:
++            attn_mask = key_padding_mask.to(device=q.device, dtype=torch.bool)[:, None, None, :]
++        return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=enable_gqa)
++
++    if key_padding_mask is not None:
++        device = q.device
++        kpm = key_padding_mask.to(device=device, dtype=torch.bool)
++        if Tq == 1:
++            # single-token decode: the (real) current token attends to all real keys
++            attn_mask = kpm[:, None, None, :]
++            if 0 <= window < Tk:
++                col_idx = torch.arange(Tk, device=device)
++                attn_mask = attn_mask & (((Tk - 1) - col_idx) <= window)[None, None, None, :]
++            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=enable_gqa)
++        row_idx = (Tk - Tq) + torch.arange(Tq, device=device).unsqueeze(1)
++        col_idx = torch.arange(Tk, device=device).unsqueeze(0)
++        mask2d = col_idx <= row_idx
++        if 0 <= window < Tk:
++            mask2d = mask2d & ((row_idx - col_idx) <= window)
++        m = mask2d.unsqueeze(0) & kpm[:, None, :]
++        m = m | (col_idx == row_idx).unsqueeze(0)  # keep diagonal open (see docstring)
++        return F.scaled_dot_product_attention(q, k, v, attn_mask=m.unsqueeze(1), enable_gqa=enable_gqa)
++
+     # Full context, same length
+     if (window < 0 or window >= Tq) and Tq == Tk:
+         return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=enable_gqa)
+@@ -98,7 +141,7 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
+ # =============================================================================
+ # Public API: Same interface as FA3
+ # =============================================================================
+-def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
++def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1), key_padding_mask=None):
+     """
+     Flash Attention for training (no KV cache).
+ 
+@@ -106,11 +149,14 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+         q, k, v: Tensors of shape (B, T, H, D)
+         causal: Whether to use causal masking
+         window_size: (left, right) sliding window. -1 means unlimited.
++        key_padding_mask: optional bool (B, Tk), True = real token. When given,
++            the explicit-mask SDPA path is used (FA3 cannot take arbitrary
++            masks) and causal masking is always applied.
+ 
+     Returns:
+         Output tensor of shape (B, T, H, D)
+     """
+-    if _use_fa3():
++    if key_padding_mask is None and _use_fa3():
+         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+ 
+     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
+@@ -118,12 +164,13 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
+     k = k.transpose(1, 2)
+     v = v.transpose(1, 2)
+     enable_gqa = q.size(1) != k.size(1)
+-    y = _sdpa_attention(q, k, v, window_size, enable_gqa)
++    y = _sdpa_attention(q, k, v, window_size, enable_gqa, key_padding_mask=key_padding_mask,
++                        causal=causal)
+     return y.transpose(1, 2)  # back to (B, T, H, D)
+ 
+ 
+ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=None,
+-                            causal=False, window_size=(-1, -1)):
++                            causal=False, window_size=(-1, -1), key_padding_mask=None):
+     """
+     Flash Attention with KV cache for inference.
+ 
+@@ -140,13 +187,16 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
+     Returns:
+         Output tensor of shape (B, T_new, H, D)
+     """
+-    if _use_fa3():
++    if key_padding_mask is None and _use_fa3():
+         return _fa3.flash_attn_with_kvcache(
+             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
+             causal=causal, window_size=window_size
+         )
+ 
+-    # SDPA fallback: manually manage KV cache
++    # SDPA fallback: manually manage KV cache.
++    # key_padding_mask (bool, (B, pos+T_new), True = real) enables left-padded
++    # batched inference; positions stay uniform across rows (all rows padded to
++    # the same length), so the uniform cache_seqlens assumption still holds.
+     B, T_new, H, D = q.shape
+     pos = cache_seqlens[0].item()  # assume uniform position across batch
+ 
+@@ -166,7 +216,11 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
+     v_sdpa = v_full.transpose(1, 2)
+ 
+     enable_gqa = q_sdpa.size(1) != k_sdpa.size(1)
+-    y_sdpa = _sdpa_attention(q_sdpa, k_sdpa, v_sdpa, window_size, enable_gqa)
++    if key_padding_mask is not None:
++        assert key_padding_mask.shape[1] == end_pos, \
++            f"key_padding_mask covers {key_padding_mask.shape[1]} keys, cache has {end_pos}"
++    y_sdpa = _sdpa_attention(q_sdpa, k_sdpa, v_sdpa, window_size, enable_gqa,
++                             key_padding_mask=key_padding_mask, causal=causal)
+ 
+     return y_sdpa.transpose(1, 2)  # back to (B, T, H, D)
+ 
+diff --git a/parcae_lm/models/config.py b/parcae_lm/models/config.py
+index 19d1f6b..9dcf262 100644
+--- a/parcae_lm/models/config.py
++++ b/parcae_lm/models/config.py
+@@ -47,6 +47,17 @@ class Config:
+ 
+     # Block details
+     attn_impl: Literal["flash", "sdpa", "debug-skip"] = "flash"  # "flash" auto-selects FA3 on Hopper, SDPA elsewhere
++    causal: bool = True  # False = bidirectional attention (masked-diffusion LMs)
++    # Diffusion-time conditioning. Required for UNIFORM-noise diffusion (the noise
++    # level t is NOT recoverable from a uniform-corrupted sequence, unlike masked
++    # diffusion where it is the [MASK] fraction -- so UDLM sets time_conditioning
++    # True for uniform and False for masked). Adds a fixed sinusoidal featurization
++    # of t followed by one Linear(time_freq_dim -> n_embd), broadcast-added to the
++    # token embeddings. Cost at n_embd=1024, time_freq_dim=256: 263,168 params
++    # (+0.068% at 370M). Left False => the module is not created at all and the
++    # AR/MDM forward paths are byte-identical to upstream.
++    time_conditioning: bool = False
++    time_freq_dim: int = 256
+     norm_eps: float = 1e-5
+     mlp_class_name: str = "BaseMLP"
+     nonlin_name: str = "GELU"  # draws from torch.nn first
+@@ -66,6 +77,12 @@ class Config:
+     clip_qkv: Optional[float] = None  # 8 in olmo1.7
+     qk_norm: bool = False
+     logit_softcap: Optional[float] = None  # e.g. 15.0 for nanochat-style logit bounding
++    # nanochat-style value embeddings: a per-layer Embedding(vocab, kv_dim) table on
++    # alternating layers (mixer.has_ve), gated into V by `attn.ve_gate`. True keeps every
++    # existing config and every saved model_config without this key unchanged. False
++    # creates no tables and no ve_gate; `value_embeds` stays an EMPTY ModuleDict, because
++    # every forward path (here, receval, eval drivers) tests `str(i) in value_embeds`.
++    use_value_embeds: bool = True
+ 
+     # Implementation handles
+     activation_checkpoint_impl: str = "per-block"
+diff --git a/parcae_lm/models/gpt/gpt.py b/parcae_lm/models/gpt/gpt.py
+index 33ee787..fd966a7 100644
+--- a/parcae_lm/models/gpt/gpt.py
++++ b/parcae_lm/models/gpt/gpt.py
+@@ -7,6 +7,7 @@ from parcae_lm.models.gpt.config import GPTConfig
+ from parcae_lm.ops import LinearCrossEntropyLoss
+ from parcae_lm.modules.utils import precompute_freqs_cis
+ from parcae_lm.modules.mixer import has_ve
++from parcae_lm.modules.time_cond import TimestepEmbedding
+ 
+ 
+ class GPT(torch.nn.Module):
+@@ -37,12 +38,23 @@ class GPT(torch.nn.Module):
+         )
+         head_dim = config.n_embd // config.num_attention_heads
+         kv_dim = config.num_key_value_heads * head_dim
++        # use_value_embeds=False -> an EMPTY ModuleDict, never None: every forward
++        # path tests `str(i) in self.value_embeds`.
+         self.value_embeds = torch.nn.ModuleDict({
+             str(i): torch.nn.Embedding(config.padded_vocab_size, kv_dim)
+-            for i in range(config.n_layer) if has_ve(i, config.n_layer)
++            for i in range(config.n_layer)
++            if getattr(config, "use_value_embeds", True) and has_ve(i, config.n_layer)
+         })
++        # Only created when requested -> AR/MDM graphs are unchanged.
++        self.time_embed = (
++            TimestepEmbedding(config.time_freq_dim, config.n_embd)
++            if getattr(config, "time_conditioning", False) else None
++        )
+         self.objective = objective
+-        if self.config.use_fused_head:
++        # NOTE: use_fused_head is a string; "pytorch" must select the plain head
++        # (a bare truthiness check would always build the Triton LCE, which also
++        # asserts padded_vocab_size % 4096 == 0 — impossible for MDM's +1 mask token).
++        if self.config.use_fused_head != "pytorch":
+             self.lm_head = LinearCrossEntropyLoss(
+                 config.n_embd,
+                 config.padded_vocab_size,
+@@ -55,9 +67,13 @@ class GPT(torch.nn.Module):
+             if self.config.tie_embeddings:
+                 self.lm_head.weight = self.transformer.wte.weight
+         else:
++            # plain head; with tie_embeddings the forward paths matmul against
++            # wte directly and this module's weight is the same tensor
+             self.lm_head = config.Linear(
+-                config.padded_vocab_size, config.n_embd, bias=False, init_method=config.init.fn("head")
++                config.n_embd, config.padded_vocab_size, bias=False, init_method=config.init.fn("head")
+             )
++            if self.config.tie_embeddings:
++                self.lm_head.weight = self.transformer.wte.weight
+         self.max_seq_length = self.config.block_size
+         self.mask_cache: Optional[Tensor] = None
+         self.gradient_checkpointing = gradient_checkpointing
+@@ -87,6 +103,8 @@ class GPT(torch.nn.Module):
+     def reset_parameters(self) -> None:
+         self.config.init.apply(self.transformer.wte, "embedding")
+         self.config.init.apply(self.transformer.ln_f, "normalization")
++        if self.time_embed is not None:
++            self.time_embed.reset_parameters()
+ 
+     def forward(
+         self,
+@@ -95,6 +113,7 @@ class GPT(torch.nn.Module):
+         position_ids: Optional[torch.Tensor] = None,
+         labels: Optional[torch.Tensor] = None,
+         return_logits: bool = False,
++        diffusion_t: Optional[torch.Tensor] = None,
+     ) -> dict[str, Optional[torch.Tensor]]:
+         if self.config.randomize_positions_from is not None and self.training:
+             position_ids = torch.sort(
+@@ -112,6 +131,13 @@ class GPT(torch.nn.Module):
+         if self.emb_scale != 1:
+             x = x * self.emb_scale
+ 
++        if self.time_embed is not None:
++            assert diffusion_t is not None, (
++                "time_conditioning=True but forward() got diffusion_t=None — the "
++                "uniform-diffusion objective must pass the per-sequence noise level"
++            )
++            x = x + self.time_embed(diffusion_t).to(x.dtype)[:, None, :]
++
+         for i, block in enumerate(self.transformer.h):
+             ve = self.value_embeds[str(i)](input_ids) if str(i) in self.value_embeds else None
+             if not self.gradient_checkpointing:
+@@ -123,7 +149,7 @@ class GPT(torch.nn.Module):
+             self.monitor_module(x)
+ 
+         if labels is not None:
+-            if self.config.use_fused_head:
++            if self.config.use_fused_head != "pytorch":
+                 loss = self.lm_head(x, labels)
+             else:
+                 if self.config.tie_embeddings:
+diff --git a/parcae_lm/models/parcae/config.py b/parcae_lm/models/parcae/config.py
+index 8701866..8ef3638 100644
+--- a/parcae_lm/models/parcae/config.py
++++ b/parcae_lm/models/parcae/config.py
+@@ -19,6 +19,9 @@ class ParcaeConfig(Config):
+     recurrent_embedding_dimension: int = 1024
+     recurrent_intermediation_embedding_dimension: int = 3520
+     recurrent_num_attention_heads: Optional[int] = None  # defaults to num_attention_heads if None
++    # kv heads of the core block (GQA in the loop, opt-in). None keeps the upstream behaviour:
++    # the core is MHA (kv heads = recurrent_num_attention_heads) whatever prelude/coda use.
++    recurrent_num_key_value_heads: Optional[int] = None
+     prelude_norm: bool = False
+     # Sampling
+     sampling_scheme: str = "poisson-truncated-full"
+@@ -32,6 +35,35 @@ class ParcaeConfig(Config):
+     qk_norm: bool = False
+     activation_checkpoint_impl: str = "per-iteration"
+     tie_embeddings: bool = False
++
++    # --- Architecture ablations (all default OFF => graph byte-identical to upstream) ---
++    # Loop-level hyper-connections. See parcae_lm/modules/hyper_connections.py.
++    # hc_alpha_init = 0.0 reduces the model EXACTLY to the baseline at init.
++    hyper_connections: bool = False
++    hc_n_streams: int = 4
++    hc_res_mode: Literal["diagonal", "sinkhorn", "identity"] = "diagonal"
++    hc_alpha_init: float = 0.0
++    hc_sinkhorn_iterations: int = 20
++    hc_step_conditioning: bool = False
++    # Forbid a negative loop carry (|alpha_res|). False reproduces the
++    # 2026-08-18 panel; True matches what mHC/Hyperloop/Parcae all enforce.
++    hc_res_nonneg: bool = False
++    # Per-stream logit bias that breaks the stream-permutation symmetry.
++    # 0.0 = the degenerate 2026-08-18 behaviour (streams never separate).
++    hc_stream_bias_init: float = 0.0
++    hc_n_freq: int = 8
++    # Depth attention (cross-loop value mixing inside attention). Zero new params.
++    # 'once'     -- anchors captured during loop iteration 0 only, then frozen.
++    #               Anchor count is independent of r, so it is safe under
++    #               Poisson-sampled recurrence and at untrained test-time depth,
++    #               and it keeps torch.compile to a single graph shape.
++    # 'per_loop' -- one anchor set per iteration, capped at da_max_anchors.
++    # 'within'   -- anchors reset every iteration (no cross-loop reuse; control).
++    depth_attention: bool = False
++    da_anchor_policy: Literal["once", "per_loop", "within"] = "once"
++    da_max_anchors: int = 8
++    da_stride: int = 0  # 0 => every core layer within the captured iteration(s)
++    da_uniform: bool = False  # fixed uniform depth weights (Depth-Attention Table 5 control)
+     # Model class selection
+     model_class_name: Literal["Parcae"] = "Parcae"
+     # Internal flag to prevent recursion when creating nested config
+@@ -73,13 +105,20 @@ class ParcaeConfig(Config):
+             f"recurrent_embedding_dimension ({self.recurrent_embedding_dimension}) must be divisible by "
+             f"recurrent_num_attention_heads ({recurrent_num_heads})"
+         )
++        recurrent_num_kv_heads = self.recurrent_num_key_value_heads
++        if recurrent_num_kv_heads is None:
++            recurrent_num_kv_heads = recurrent_num_heads  # upstream: MHA core
++        assert recurrent_num_heads % recurrent_num_kv_heads == 0, (
++            f"recurrent_num_attention_heads ({recurrent_num_heads}) must be divisible by "
++            f"recurrent_num_key_value_heads ({recurrent_num_kv_heads})"
++        )
+         
+         recurrent_config = replace(
+             self,
+             n_embd=self.recurrent_embedding_dimension,
+             intermediate_size=self.recurrent_intermediation_embedding_dimension,
+             num_attention_heads=recurrent_num_heads,
+-            num_key_value_heads=recurrent_num_heads,
++            num_key_value_heads=recurrent_num_kv_heads,
+             _is_recurrent_block_config=True,
+         )
+         
+diff --git a/parcae_lm/models/parcae/parcae.py b/parcae_lm/models/parcae/parcae.py
+index e84aca2..6051f34 100644
+--- a/parcae_lm/models/parcae/parcae.py
++++ b/parcae_lm/models/parcae/parcae.py
+@@ -12,7 +12,22 @@ from parcae_lm.models.parcae.config import ParcaeConfig
+ from parcae_lm.ops import LinearCrossEntropyLoss
+ from parcae_lm.modules.utils import precompute_freqs_cis
+ from parcae_lm.modules.injection import _get_injection_method
++from parcae_lm.modules.hyper_connections import LoopHyperConnection
++from parcae_lm.modules.depth_attention import make_depth_state
+ from parcae_lm.modules.mixer import has_ve
++from parcae_lm.modules.time_cond import TimestepEmbedding
++
++
++def _broadcast_depth_mask(active_mask: Tensor, x: Tensor, per_token: bool) -> Tensor:
++    """
++    Shape a per-sequence [B] or per-token [B, T] recurrence mask so it broadcasts
++    against the loop state. The state is [B, T, D] normally but [B, T, n, D] with
++    hyper-connections, so the number of trailing singleton dims is derived from
++    `x` rather than hard-coded.
++    """
++    lead = 2 if per_token else 1
++    return active_mask.view(*active_mask.shape[:lead], *([1] * (x.dim() - lead)))
++
+ 
+ class Parcae(torch.nn.Module):
+     _default_objective = {"ignore_index": -100, "z_regularization": 0.0}
+@@ -62,15 +77,41 @@ class Parcae(torch.nn.Module):
+         )
+         if config.prelude_norm:
+             transformer_dict["ln_prelude"] = config.Norm(config.n_embd, eps=config.norm_eps)
++        # Loop-level hyper-connections (architecture ablation; OFF by default).
++        # Named 'hyper' so recpre/optim/muon_adamw.py routes its params to AdamW.
++        if getattr(config, "hyper_connections", False):
++            transformer_dict["hyper"] = LoopHyperConnection(
++                n_streams=config.hc_n_streams,
++                dim=config.recurrent_embedding_dimension,
++                res_mode=config.hc_res_mode,
++                alpha_init=config.hc_alpha_init,
++                sinkhorn_iterations=config.hc_sinkhorn_iterations,
++                step_conditioning=config.hc_step_conditioning,
++                res_nonneg=getattr(config, "hc_res_nonneg", False),
++                stream_bias_init=getattr(config, "hc_stream_bias_init", 0.0),
++                n_freq=config.hc_n_freq,
++            )
+         self.transformer = torch.nn.ModuleDict(transformer_dict)
+ 
+         head_dim = config.n_embd // config.num_attention_heads
+         kv_dim = config.num_key_value_heads * head_dim
++        # Core layers attend with the core block's own kv heads and width. Equal to kv_dim for
++        # every config whose core matches prelude/coda (all pre-existing ones); differs, e.g.,
++        # for GQA prelude/coda around the default MHA core, where kv_dim crashed in the mixer.
++        core_kv_dim = recurrent_config.num_key_value_heads * recurrent_config.head_size
++        core_ids = range(config.n_layers_in_prelude, config.n_layers_in_prelude + config.n_layers_in_recurrent_block)
+         n_effective_layers = config.n_layers_in_prelude + config.n_layers_in_recurrent_block + config.n_layers_in_coda
++        # use_value_embeds=False -> EMPTY ModuleDict (the mixer then builds no ve_gate).
+         self.value_embeds = torch.nn.ModuleDict({
+-            str(i): torch.nn.Embedding(config.padded_vocab_size, kv_dim)
+-            for i in range(n_effective_layers) if has_ve(i, n_effective_layers)
++            str(i): torch.nn.Embedding(config.padded_vocab_size, core_kv_dim if i in core_ids else kv_dim)
++            for i in range(n_effective_layers)
++            if getattr(config, "use_value_embeds", True) and has_ve(i, n_effective_layers)
+         })
++        # Only created when requested -> AR/MDM/LDLM graphs are unchanged.
++        self.time_embed = (
++            TimestepEmbedding(config.time_freq_dim, config.n_embd)
++            if getattr(config, "time_conditioning", False) else None
++        )
+ 
+         self.emb_scale = config.init.embedding_scale
+         if config.use_fused_head == "cce":
+@@ -135,6 +176,8 @@ class Parcae(torch.nn.Module):
+     def reset_parameters(self) -> None:
+         self.config.init.apply(self.transformer.wte, "embedding")
+         self.config.init.apply(self.transformer.ln_f, "normalization")
++        if self.time_embed is not None:
++            self.time_embed.reset_parameters()
+     
+     def forward(
+         self,
+@@ -144,6 +187,7 @@ class Parcae(torch.nn.Module):
+         labels: Optional[torch.Tensor] = None,
+         return_logits: bool = False,
+         num_steps_pair: Optional[torch.Tensor] = None,
++        diffusion_t: Optional[torch.Tensor] = None,
+     ) -> dict[str, Optional[torch.Tensor]]:
+         if self.config.randomize_positions_from is not None and self.training:
+             position_ids = torch.sort(  # need to fork rng for distributed
+@@ -158,7 +202,19 @@ class Parcae(torch.nn.Module):
+         input_embeds = self.transformer.wte(input_ids)
+         if self.emb_scale != 1:
+             input_embeds = input_embeds * self.emb_scale
+-        
++
++        # Diffusion-time conditioning (uniform-noise objective only). Injected into
++        # the PRELUDE input, i.e. before the recurrent block, so every loop
++        # iteration sees it through the injected input embedding — parcae
++        # re-injects input_embeds at each iteration, so t is available at all
++        # depths without touching the recurrent state.
++        if self.time_embed is not None:
++            assert diffusion_t is not None, (
++                "time_conditioning=True but forward() got diffusion_t=None — the "
++                "uniform-diffusion objective must pass the per-sequence noise level"
++            )
++            input_embeds = input_embeds + self.time_embed(diffusion_t).to(input_embeds.dtype)[:, None, :]
++
+         self._current_input_ids = input_ids
+ 
+         for i, block in enumerate(self.transformer.prelude):
+@@ -174,6 +230,9 @@ class Parcae(torch.nn.Module):
+             attention_mask,
+             num_steps_pair,
+         )
++        # Collapse the n hyper-connection streams (mean, as in HC/mHC/Hyperloop)
++        # before the readout projection. No-op when hyper-connections are off.
++        x = self.contract_state(x)
+         x_rec_output = x
+ 
+         x = self.transformer.C(x)
+@@ -244,6 +303,11 @@ class Parcae(torch.nn.Module):
+     @torch._dynamo.disable(recursive=False)  # type: ignore
+     def iterate_forward(self, input_embeds, freqs_cis, mask, num_steps_pair: Optional[torch.Tensor] = None):
+         x = self.initialize_state(input_embeds)
++        # Depth-attention anchors live for one forward pass. Created here (and
++        # mirrored in receval's forward_for_generation) and carried on `self`
++        # like `_current_input_ids`, so the signatures that the activation
++        # checkpoint wrapper and receval both call stay unchanged.
++        self._depth_state = make_depth_state(self.config, len(self.transformer.core_block))
+ 
+         if self.recurrent_iteration_method in ["per-batch"]:
+             if num_steps_pair is None:
+@@ -339,7 +403,7 @@ class Parcae(torch.nn.Module):
+                         active_mask = (step < n_per_sample)  # [batch_size] or [batch_size, seq_len]
+                         step_t = torch.tensor(step, device=input_embeds.device)
+                         x_new = self.update_recurrent_state(xk, input_embeds, freqs_cis, mask, step_t, total_steps)
+-                        mask_expanded = active_mask[..., None] if per_token else active_mask[:, None, None]
++                        mask_expanded = _broadcast_depth_mask(active_mask, x, per_token)
+                         x = torch.where(mask_expanded, x_new, x)
+ 
+                 for step in range(num_steps_with_grad_int):
+@@ -352,16 +416,30 @@ class Parcae(torch.nn.Module):
+                         )
+                     else:
+                         x_new = self.update_recurrent_state(xk, input_embeds, freqs_cis, mask, step_t, total_steps)
+-                    mask_expanded = active_mask[..., None] if per_token else active_mask[:, None, None]
++                    mask_expanded = _broadcast_depth_mask(active_mask, x, per_token)
+                     x = torch.where(mask_expanded, x_new, x)
+         else:
+             raise ValueError(f"Invalid recurrent iteration method: {self.recurrent_iteration_method}")
+ 
+-        return x, num_steps_no_grad, num_steps_with_grad, xk.detach()
++        # `xk` (the second-to-last loop state) is only consumed by monitor_module,
++        # which compares it against the CONTRACTED state, so collapse it here too.
++        # Leaving it expanded makes `x_rec - xk` try to broadcast [B,T,D] against
++        # [B,T,n,D] and dies inside the compiled telemetry graph.
++        return x, num_steps_no_grad, num_steps_with_grad, self.contract_state(xk).detach()
+     
+     def core_block_forward(
+         self, x, input_embeds, freqs_cis, mask, step: Tensor, total_steps: Tensor, **kwargs
+     ):
++        # --- hyper-connections: read the n streams down to one ---------------
++        # Parcae's diagonal injection is applied AFTER the read and is left
++        # untouched, so the spectral constraint the stability result rests on
++        # still governs the input path.
++        hc = self.transformer["hyper"] if "hyper" in self.transformer else None
++        hc_coeffs = None
++        if hc is not None:
++            x_state = x
++            x, hc_coeffs = hc.read(x, step, total_steps)
++
+         x = self.transformer.adapter(x,input_embeds)
+ 
+         if not self.training:
+@@ -376,6 +454,9 @@ class Parcae(torch.nn.Module):
+             ve_idx = str(core_ve_offset + layer_idx)
+             ve = self.value_embeds[ve_idx](self._current_input_ids) if ve_idx in self.value_embeds else None
+             block_kwargs = {"ve": ve}
++            depth_state = getattr(self, "_depth_state", None)
++            if depth_state is not None:
++                block_kwargs["depth_anchors"] = depth_state
+             if past_key_values is not None:
+                 block_kwargs["past_key_values"] = past_key_values
+                 block_kwargs["step_idx"] = torch.tensor(step_idx_base + layer_idx, dtype=torch.long)
+@@ -383,6 +464,10 @@ class Parcae(torch.nn.Module):
+                 x = self.config.checkpoint(block, x, freqs_cis, mask, **block_kwargs)
+             else:
+                 x = block(x, freqs_cis, mask, **block_kwargs)
++
++        # --- hyper-connections: write the loop output back into the n streams -
++        if hc is not None:
++            x = hc.write(x_state, x, hc_coeffs)
+         return x
+ 
+     @torch._dynamo.disable(recursive=False)  # type: ignore
+@@ -553,6 +638,18 @@ class Parcae(torch.nn.Module):
+             x = torch.randn(tuple(shape), device=input_embeds.device, dtype=input_embeds.dtype)
+             std, mean = torch.std_mean(x, dim=-1, keepdim=True)
+             x = (x - mean) / (std + 1e-8)
++        # Hyper-connections widen the loop-carried state to n streams. The draw
++        # above is unchanged (same shape, same RNG consumption as the baseline)
++        # and is then REPLICATED, so every stream starts identical -- which is
++        # what makes the alpha=0 reduction to the baseline exact.
++        if getattr(self.config, "hyper_connections", False):
++            x = LoopHyperConnection.expand(x, self.config.hc_n_streams)
++        return x
++
++    def contract_state(self, x: Tensor) -> Tensor:
++        """Collapse the expanded loop state back to [B, T, D] before `C`. No-op when HC is off."""
++        if getattr(self.config, "hyper_connections", False) and x.dim() == 4:
++            return LoopHyperConnection.contract(x)
+         return x
+ 
+     @torch.no_grad()
+diff --git a/parcae_lm/modules/mixer.py b/parcae_lm/modules/mixer.py
+index 215d508..8487238 100644
+--- a/parcae_lm/modules/mixer.py
++++ b/parcae_lm/modules/mixer.py
+@@ -20,6 +20,45 @@ def has_ve(layer_idx: int, n_layer: int) -> bool:
+     return layer_idx % 2 == (n_layer - 1) % 2
+ 
+ 
++def depth_mix_values(
++    q: Tensor, k: Tensor, v: Tensor, anchors: list, uniform: bool = False
++) -> Tensor:
++    """
++    Depth attention (arXiv:2606.05014): mix VALUE states across depth before the
++    ordinary token-axis attention runs.
++
++    For every (token, kv-group) the current query scores the keys of a set of
++    earlier-depth anchors plus the current layer's own key, softmaxes over the
++    DEPTH axis, and returns the correspondingly weighted mixture of values.
++    Keys are left untouched -- the paper's ablation has value-only 2.2115,
++    key+value 2.2198, key-only 2.2354 vs vanilla 2.2348, i.e. mixing keys
++    destroys the gain.
++
++    Adds no parameters. `uniform=True` replaces the softmax with a flat average,
++    which is the paper's Table-5 control (it already captures ~84% of the gain,
++    so it is the cheap way to test whether adaptivity is doing any work here).
++
++    Shapes: q [B,T,H,hd]; k, v [B,T,Hkv,hd]; anchors is a list of (k_d, v_d)
++    each shaped like k/v. Returns v-like [B,T,Hkv,hd].
++    """
++    if not anchors:
++        return v
++    ks = torch.stack([a[0] for a in anchors] + [k], dim=0)  # [D+1,B,T,Hkv,hd]
++    vs = torch.stack([a[1] for a in anchors] + [v], dim=0)
++    if uniform:
++        return vs.mean(dim=0).to(v.dtype)
++    n_kv = k.shape[2]
++    if q.shape[2] != n_kv:  # GQA: average the query heads inside each kv group
++        B, T, H, hd = q.shape
++        q = q.view(B, T, n_kv, H // n_kv, hd).mean(dim=3)
++    # einsum rather than (p.unsqueeze(-1) * vs).sum(0): the latter materialises
++    # a [D+1,B,T,Hkv,hd] product per site (~0.6 GB at 370M shapes) and saves it
++    # for backward. Softmax in fp32 for stability.
++    logits = torch.einsum("dbthc,bthc->dbth", ks.float(), q.float()) * (q.shape[-1] ** -0.5)
++    probs = torch.softmax(logits, dim=0).to(vs.dtype)
++    return torch.einsum("dbth,dbthc->bthc", probs, vs)
++
++
+ class CausalSelfAttention(torch.nn.Module):
+     def __init__(self, config: "AnyConfig", layer_id: int) -> None:
+         super().__init__()
+@@ -43,7 +82,7 @@ class CausalSelfAttention(torch.nn.Module):
+         self.ve_gate_channels = 32
+         self.ve_gate = (
+             torch.nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False)
+-            if has_ve(layer_id, config.n_layer) else None
++            if getattr(config, "use_value_embeds", True) and has_ve(layer_id, config.n_layer) else None
+         )
+         self.monitoring = False
+         self.latest_metrics = {}
+@@ -79,6 +118,16 @@ class CausalSelfAttention(torch.nn.Module):
+         if self.config.qk_norm:
+             q, k = norm(q), norm(k)
+ 
++        # --- depth attention -------------------------------------------------
++        # Applied on the SAME q/k that token attention will use, i.e. after RoPE
++        # and after qk_norm. (The reference implementation norms before RoPE;
++        # using a different q/k space here than the one the anchors were stored
++        # in would make the depth logits meaningless.)
++        depth = kwargs.get("depth_anchors")
++        if depth is not None:
++            v = depth_mix_values(q, k, v, depth.anchors, uniform=depth.uniform)
++            depth.maybe_capture(self.layer_id, k, v)
++
+         window_size = kwargs.get("window_size", (-1, -1))
+         kv_cache = kwargs.get("kv_cache")
+         past_key_values = kwargs.get("past_key_values")
+@@ -86,12 +135,14 @@ class CausalSelfAttention(torch.nn.Module):
+ 
+         if kv_cache is not None:
+             k_cache, v_cache = kv_cache.get_layer_cache(self.layer_id)
++            # mask, if given, is a bool key-padding mask (B, T_keys_total): True = real
+             y = flash_attn.flash_attn_with_kvcache(
+                 q, k_cache, v_cache,
+                 k=k, v=v,
+                 cache_seqlens=kv_cache.cache_seqlens,
+-                causal=True,
++                causal=self.config.causal,
+                 window_size=window_size,
++                key_padding_mask=mask,
+             )
+             if self.layer_id == kv_cache.n_layers - 1:
+                 kv_cache.advance(T)
+@@ -102,9 +153,12 @@ class CausalSelfAttention(torch.nn.Module):
+             k_cached, v_cached = past_key_values.update(k_for_cache, v_for_cache, step_idx)
+             k_full = k_cached.transpose(1, 2)
+             v_full = v_cached.transpose(1, 2)
+-            y = flash_attn.flash_attn_func(q, k_full, v_full, causal=True, window_size=window_size)
++            # mask, if given, is a bool key-padding mask (B, T_keys_total): True = real
++            y = flash_attn.flash_attn_func(q, k_full, v_full, causal=self.config.causal, window_size=window_size,
++                                           key_padding_mask=mask)
+         else:
+-            y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
++            y = flash_attn.flash_attn_func(q, k, v, causal=self.config.causal, window_size=window_size,
++                                           key_padding_mask=mask)
+ 
+         y = y.contiguous().view(B, T, C)
+         return self.c_proj(y)
+diff --git a/parcae_lm/modules/mlp.py b/parcae_lm/modules/mlp.py
+index 1007ef6..ac51b52 100644
+--- a/parcae_lm/modules/mlp.py
++++ b/parcae_lm/modules/mlp.py
+@@ -38,4 +38,41 @@ class GatedMLP(torch.nn.Module):
+     def forward(self, x: Tensor) -> Tensor:
+         x_fc_1, x_fc_2 = self.fc(x).chunk(2, dim=-1)
+         x = self.nonlin(x_fc_1) * x_fc_2
+-        return self.proj(x)
+\ No newline at end of file
++        return self.proj(x)
++
++
++class LLaMAMLP(torch.nn.Module):
++    """SwiGLU with SEPARATE gate and up matrices (Llama/SmolLM layout, litgpt naming):
++
++        proj(nonlin(fc_1(x)) * fc_2(x))    fc_1 = gate, fc_2 = up, proj = down
++
++    Computes exactly what GatedMLP computes with fc.weight = cat([fc_1.weight,
++    fc_2.weight]) -- same function, same parameter count. It exists for the
++    optimizer: Muon orthogonalises each matrix as a whole and scales its LR by
++    sqrt(max(1, rows/cols)), so GatedMLP's fused [2*I, d] fc is orthogonalised
++    JOINTLY with LR scale sqrt(2I/d) (2.31 at 2560/960), whereas fc_1/fc_2 are two
++    [I, d] matrices orthogonalised independently at sqrt(I/d) (1.63) -- the standard
++    Llama-under-Muon layout. Both land in one (I, d) Muon bucket.
++
++    Init: fc_1/fc_2 use "in_proj" and proj uses "out_proj", i.e. exactly BaseMLP's
++    fc/proj treatment (scaled-zero: std sqrt(2/(5d)) orthogonal, and proj = 0).
++    `proj` keeps the name every other MLP here uses for the down projection.
++    """
++
++    def __init__(self, config: AnyConfig, layer_id: int, in_features: int = 0) -> None:
++        super().__init__()
++        self.config = config
++        in_features = config.n_embd if in_features == 0 else in_features
++        self.fc_1 = config.Linear(
++            in_features, config.intermediate_size, bias=config.bias, init_method=config.init.fn("in_proj", layer_id)
++        )
++        self.fc_2 = config.Linear(
++            in_features, config.intermediate_size, bias=config.bias, init_method=config.init.fn("in_proj", layer_id)
++        )
++        self.proj = config.Linear(
++            config.intermediate_size, config.n_embd, bias=config.bias, init_method=config.init.fn("out_proj", layer_id)
++        )
++        self.nonlin = config.Nonlin()
++
++    def forward(self, x: Tensor) -> Tensor:
++        return self.proj(self.nonlin(self.fc_1(x)) * self.fc_2(x))
+\ No newline at end of file
+diff --git a/receval/models/parcae.py b/receval/models/parcae.py
+index 7c10f3b..3e8bb6c 100644
+--- a/receval/models/parcae.py
++++ b/receval/models/parcae.py
+@@ -108,9 +108,19 @@ class ModelingParcae(Parcae):
+         n_prelude = len(self.transformer.prelude)
+         n_core = len(self.transformer.core_block)
+         x = self.initialize_state(input_embeds)
++        # Mirror of Parcae.iterate_forward: depth-attention anchors are per
++        # forward pass. Omitting this would silently run the ablation arms with
++        # depth attention DISABLED at eval time while it was on during training.
++        from parcae_lm.modules.depth_attention import make_depth_state as _mds
++        self._depth_state = _mds(self.config, n_core)
+         total_steps = torch.tensor(num_steps)
+         for recurrence in range(num_steps):
+             x = self.core_block_forward(x, input_embeds, freqs_cis, attention_mask, step=torch.tensor(recurrence), total_steps=total_steps, past_key_values=past_key_values, step_idx_base=n_prelude + recurrence * n_core)
++        # Mirror of Parcae.forward: collapse hyper-connection streams before the
++        # readout. MUST stay in sync with the training forward -- this is a second
++        # hand-written copy of the loop and `from_pretrained` loads with
++        # strict=False, so a divergence here fails silently.
++        x = self.contract_state(x)
+         x = self.transformer.C(x)
+         coda_base = n_prelude + num_steps * n_core
+         coda_ve_offset = n_prelude + n_core
+diff --git a/recpre/data_loading_utils.py b/recpre/data_loading_utils.py
+index dbec712..a7958f0 100644
+--- a/recpre/data_loading_utils.py
++++ b/recpre/data_loading_utils.py
+@@ -250,3 +250,12 @@ def generic_collate_fn(
+ 
+     input_ids, label_ids = shift_inputs_and_labels(inputs_batch, labels_batch, tokenizer)
+     return input_ids, label_ids, metadata
++
++
++def packed_concat_collate(batch):
++    """Trivial collate for PackedParquetStream: rows are already full
++    pack_length (= block_size + 1) sequences, so just stack and split into
++    input/label the same way BestFitPackingCollator does."""
++    import torch
++    rows = torch.stack(list(batch), dim=0)
++    return rows[:, :-1].contiguous(), rows[:, 1:].contiguous(), [None] * len(batch)
+diff --git a/recpre/huggingface_dataset.py b/recpre/huggingface_dataset.py
+index 8fa804f..07213e9 100644
+--- a/recpre/huggingface_dataset.py
++++ b/recpre/huggingface_dataset.py
+@@ -143,6 +143,7 @@ class ParquetStreamPure(IterableDataset):
+         stateful=True,  # this dataset is by default (suprisingly) stateful, even outside of iter(dataset)!
+         plan_for_later_rank_expansion_to=8,
+         tokenizer=None,  # Optional tokenizer for raw text data
++        file_shuffle_seed=None,  # 2026-10-17: COMMON seed for the file-list shuffle (train_file_partition); None = legacy (seed)
+     ):
+         # Make rank visible for any early error handling
+         self.process_rank = process_rank
+@@ -158,7 +159,7 @@ class ParquetStreamPure(IterableDataset):
+         else:
+             parquet_files = sorted(str(p) for p in Path(dataset_folder_path).rglob(f"{prefix}*.parquet"))
+         if shuffle_filenames:
+-            random.Random(seed).shuffle(parquet_files)
++            random.Random(seed if file_shuffle_seed is None else file_shuffle_seed).shuffle(parquet_files)
+ 
+         # Shard files for distributed training
+         if plan_for_later_rank_expansion_to > 0:
+@@ -205,9 +206,88 @@ class ParquetStreamPure(IterableDataset):
+         if not self.stateful:
+             self._state_init()
+ 
+-        while self._state["file_idx"] < len(self.parquet_files):
++        # DataLoader-worker sharding: without this, num_workers>0 hands every
++        # worker the rank's FULL file list -> each document delivered num_workers
++        # times. Split the rank's files across workers (file_idx indexes into
++        # this worker-local list). With num_workers=0 this is a no-op.
++        worker_info = torch.utils.data.get_worker_info()
++        if worker_info is not None and worker_info.num_workers > 1:
++            files = self.parquet_files[worker_info.id::worker_info.num_workers]
++        else:
++            files = self.parquet_files
++        if len(files) == 0:
++            return  # more workers than files on this rank: idle worker
++
++        import os
++        if os.environ.get("PARCAE_PREFETCH_ROWGROUPS", "0") == "1":
++            # Threaded one-slot lookahead: read + tokenize the NEXT row group while
++            # the trainer consumes the current one (the HF tokenizer releases the
++            # GIL, so this overlaps compute). State semantics are IDENTICAL to the
++            # synchronous path: file_idx/row_group_idx advance only when a group is
++            # swapped in for consumption, and the shuffle rng is consumed in the
++            # same order — a checkpoint taken mid-stream resumes exactly as before.
++            import threading
++            import queue as _queue
++            q = _queue.Queue(maxsize=2)
++            stop = threading.Event()
++            start_fi, start_rgi = self._state["file_idx"], self._state["row_group_idx"]
++
++            def producer():
++                fi, rgi = start_fi, start_rgi
++                while fi < len(files) and not stop.is_set():
++                    pf = pq.ParquetFile(files[fi])
++                    if rgi >= pf.num_row_groups:
++                        fi += 1
++                        rgi = 0
++                        continue
++                    raw = pf.read_row_group(rgi).column(self.token_column).to_pylist()
++                    if self.tokenizer is not None and raw and isinstance(raw[0], str):
++                        raw = [self.tokenizer.encode(t, return_tensors=False) for t in raw]
++                    while not stop.is_set():  # stop-aware put: never block forever on teardown
++                        try:
++                            q.put((fi, rgi, raw), timeout=1.0)
++                            break
++                        except _queue.Full:
++                            continue
++                    rgi += 1
++                while not stop.is_set():
++                    try:
++                        q.put(None, timeout=1.0)
++                        break
++                    except _queue.Full:
++                        continue
++
++            t = threading.Thread(target=producer, daemon=True)
++            t.start()
++            try:
++                while True:
++                    if not self._state["buffer"]:
++                        item = q.get()
++                        if item is None:
++                            break
++                        fi, rgi, raw = item
++                        self._state["file_idx"] = fi
++                        self._state["buffer"] = raw
++                        if self.shuffle:
++                            self._state["rng_state"] = self._state["rng"].getstate()
++                            self._state["rng"].shuffle(self._state["buffer"])
++                        self._state["row_group_idx"] = rgi + 1
++                    while self._state["buffer"]:
++                        yield torch.as_tensor(self._state["buffer"].pop(), dtype=torch.long)
++            finally:
++                stop.set()
++                try:  # drain so a blocked put wakes immediately
++                    while True:
++                        q.get_nowait()
++                except _queue.Empty:
++                    pass
++                t.join(timeout=30)  # let an in-flight tokenize finish; avoids
++                # daemon-thread teardown aborts at interpreter shutdown
++            return
++
++        while self._state["file_idx"] < len(files):
+             if not self._state["buffer"]:
+-                pf = pq.ParquetFile(self.parquet_files[self._state["file_idx"]])
++                pf = pq.ParquetFile(files[self._state["file_idx"]])
+                 if self._state["row_group_idx"] >= pf.num_row_groups:
+                     self._state["file_idx"] += 1
+                     self._state["row_group_idx"] = 0
+@@ -524,3 +604,34 @@ class RandomTokensDataset(IterableDataset):
+ 
+     def load_state_dict(self, state_dict):
+         self.idx = state_dict["idx"]
++
++
++class PackedParquetStream(ParquetStreamPure):
++    """Concatenation packing on top of ParquetStreamPure.
++
++    ParquetStreamPure yields one tokenized document per step; the best-fit
++    collator is then handed only `micro_batch_size` docs per call but must fill
++    `micro_batch_size` rows of `block_size` tokens, so on sub-block corpora
++    (FineWeb-Edu mean ~977 tok vs block 2048) it stays starved and pads ~50-67%
++    of every batch. This subclass instead concatenates the document token stream
++    and yields fixed `pack_length`-token rows, so every row is full (padding only
++    in the final partial row at end-of-data). No per-document separators and
++    cross-document attention — identical to the existing pqds-pure path except
++    that packing now happens document-boundary-free at the dataset level.
++
++    Resume note: the partial (< pack_length) carry buffer is not checkpointed, so
++    a resume loses up to pack_length-1 tokens and re-aligns packing — negligible
++    for multi-billion-token runs.
++    """
++
++    def __init__(self, *args, pack_length: int, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.pack_length = pack_length
++
++    def __iter__(self):
++        buf: list[int] = []
++        for doc in super().__iter__():           # 1D LongTensor per document
++            buf.extend(doc.tolist())
++            while len(buf) >= self.pack_length:
++                yield torch.as_tensor(buf[:self.pack_length], dtype=torch.long)
++                del buf[:self.pack_length]
+diff --git a/recpre/monitor.py b/recpre/monitor.py
+index 03785cb..d893a40 100644
+--- a/recpre/monitor.py
++++ b/recpre/monitor.py
+@@ -271,6 +271,10 @@ def _get_peak_flops(fabric_precision, device_name: str) -> int:
+     elif "A100" in device_name:
+         # data from https://www.nvidia.com/en-us/data-center/a100/
+         flops = 312e12 * multiplier
++    elif "GH200" in device_name:
++        # GH200 superchip = Grace CPU + H100 (96/144 GB HBM3); H100-SXM-class
++        # tensor cores -> same dense peak as H100 SXM.
++        flops = 989e12 * multiplier
+     elif "H100" in device_name:
+         # data from https://www.nvidia.com/en-us/data-center/h100/
+         # NOTE: Specifications are one-half lower without sparsity.
+diff --git a/recpre/optim/muon_adamw.py b/recpre/optim/muon_adamw.py
+index fb2cd5d..bf40b52 100644
+--- a/recpre/optim/muon_adamw.py
++++ b/recpre/optim/muon_adamw.py
+@@ -106,7 +106,11 @@ def get_muon_param_groups(named_params, adamw_lr=3e-4, adamw_betas=(0.9, 0.95),
+         is_embed = any(x in ln for x in ['wte', 'embedding', 'embed', 'lm_head'])
+         is_norm = any(x in ln for x in ['norm', 'ln_', 'bias'])
+         # Parcae recurrent params: A_log, B, C, dt_bias - use AdamW for stability
+-        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.'])
++        # 'hyper'/'_proj' additionally cover the architecture-ablation modules
++        # (loop-level hyper-connections): their matrices are [n*D, 3n]-shaped with
++        # ~12-16 columns, so Newton-Schulz orthogonalisation is meaningless there.
++        is_parcae_recurrent = any(x in ln for x in ['a_log', 'dt_bias', 'adapter.b', 'adapter.adapter', 'transformer.c.',
++                                                    'hyper.', 'mix_proj', 'cond_proj'])
+         if p.ndim < 2 or is_embed or is_norm or is_parcae_recurrent:
+             adamw_params.append(p)
+             if verbose:
+diff --git a/recpre/settings.py b/recpre/settings.py
+index ec0ec6c..256616f 100644
+--- a/recpre/settings.py
++++ b/recpre/settings.py
+@@ -129,6 +129,21 @@ class CLISettings:
+     # Objective and Regularization
+     label_smoothing: float = 0.0
+     z_regularization: float = 0.0
++    # Masked-diffusion LM pretraining (SMDM/LLaDA absorbing-state objective).
++    # "mdm" requires model_overwrite {vocab_size: +1 for the mask token, causal: false}.
++    training_objective: str = "ar"  # "ar" | "mdm" | "uniform"
++    mdm_eps: float = 1e-3  # floor of the per-sequence masking prob p = (1-eps)*t + eps
++    mdm_mask_token_id: Optional[int] = None  # defaults to model vocab_size - 1 (the added row)
++    # UNIFORM-noise diffusion (UDLM, Schiff et al. ICLR 2025). No mask token: keep
++    # vocab_size at the real 32768. REQUIRES model_overwrite.time_conditioning: true
++    # (t is not recoverable from a uniform-corrupted sequence) and causal: false.
++    # t is clamped to [uniform_eps_lo, 1 - uniform_eps_hi]: the low clamp keeps
++    # log(1-alpha_t) finite (mirror of the masked 1/p_mask blowup), the high clamp
++    # avoids a 0/0 -> NaN once (1-t) rounds to zero in fp32. Truncation bias is
++    # downward and ~eps_hi * g(1) ~ 7e-4 nats at 1e-4; do NOT raise eps_hi to 1e-2
++    # (~0.07 nats, comparable to the effect being measured).
++    uniform_eps_lo: float = 1e-3
++    uniform_eps_hi: float = 1e-4
+     goldfish: GoldfishConfig = field(default_factory=lambda: GoldfishConfig())
+ 
+     # Implementation and backend
+@@ -190,6 +205,16 @@ class CLISettings:
+     # PKDS arguments:
+     shuffle_filenames: bool = True  # (PKDS only.) Shuffle filenames glob'd up for each prefix
+     shuffle_blocks: bool = True  # (PKDS only.) Whether to shuffle the blocks in files.
++    # 2026-10-17 opt-in "clean data" fixes (default OFF = legacy behaviour, bit-identical):
++    # train_file_partition: shuffle the TRAIN file list with the COMMON seed cfg.seed (not seed+rank)
++    #   before taking files[rank::ranks], so the ranks' file sets are a true PARTITION of the corpus.
++    #   Legacy: each rank shuffles with its own seed -> ~36% of files read by no rank and ~26% by 2+
++    #   ranks (docs seen twice). Val loader is untouched (logged val stays comparable).
++    train_file_partition: bool = False
++    # per_rank_rng: after model init + checkpoint load, reseed torch (CPU+CUDA) per rank with
++    #   seed + 1 + 1_000_003*rank + 7919*optimizer_step. Legacy: every rank shares seed_everything(seed)
++    #   and a resume restores RANK 0's RNG state on all ranks -> identical MDM masks on all 16 ranks.
++    per_rank_rng: bool = False
+     # HFDS arguments:
+     pad_to_block_size: bool = False  # Whether to pad to the block size (HFDS only).
+     add_bos: bool = True  # Whether to add the BOS token to the input (HFDS only).
+@@ -197,6 +222,9 @@ class CLISettings:
+     # BOS-aligned best-fit packing (nanochat-style): packs documents to 100% utilization, no padding.
+     pack_sequences: bool = False  # Whether to use best-fit document packing instead of padding.
+     pack_buffer_size: int = 1000  # Number of documents to buffer for best-fit selection.
++    concat_pack: bool = False  # Concatenation packing (dataset yields full block_size rows,
++    # ~zero padding). Fixes the best-fit collator's supply/demand starvation (~50-67% padding on
++    # sub-block corpora like FineWeb-Edu). Overrides pack_sequences when True.
+     data_signature: dict[str, list[str] | str] = field(
+         default_factory=lambda: {"keys": ["text"], "format_fn": "pass_text"}
+     )  # The data signature to use for processing rows of the dataset. Can be set individually per dataset. (HFDS only).
+diff --git a/scripts/train.py b/scripts/train.py
+index 61ed321..61c8fe7 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -10,6 +10,8 @@ from parcae_lm.tokenizer import Tokenizer
+ 
+ global_start_time = time.time()
+ import math
++from parcae_lm.objectives.diffusion import (
++    uniform_forward_process, uniform_loss, uniform_token_loss)  # noqa: F401
+ import os
+ import socket
+ 
+@@ -46,7 +48,7 @@ warnings.filterwarnings("ignore", message="You are using `torch.load` with `weig
+ from recpre.settings import CLISettings
+ from recpre.schedulers import get_lr_scheduler
+ 
+-from recpre.huggingface_dataset import HuggingfaceDataset, ParquetStream, ParquetStreamPure, RandomTokensDataset
++from recpre.huggingface_dataset import HuggingfaceDataset, ParquetStream, ParquetStreamPure, PackedParquetStream, RandomTokensDataset
+ from recpre.data_loading_utils import generic_collate_fn, BestFitPackingCollator
+ import recpre.utils
+ from recpre.data_scheduler_utils import DataSchedulerTracker, DataScheduler
+@@ -513,6 +515,10 @@ def startup(fabric: Fabric, cfg: CLISettings):
+ 
+     fabric.print(f"{time.ctime()[:-5]}: Checking for checkpoints...")
+     load_checkpoint(fabric, state, cfg.out_dir, cfg.run_name, cfg.model_checkpoint, cfg.resume, cfg.resume_checkpoint_path)
++    if cfg.per_rank_rng:  # 2026-10-17 opt-in: distinct MDM mask/noise streams per rank (after init AND after a resume)
++        _prr_seed = cfg.seed + 1 + 1_000_003 * fabric.global_rank + 7919 * int(state["optimizer_step"])
++        torch.manual_seed(_prr_seed)
++        print(f"[per_rank_rng] rank {fabric.global_rank}: torch reseeded with {_prr_seed} at optimizer_step {int(state['optimizer_step'])}", flush=True)
+     
+     if state.get("wandb_run_id") and fabric.global_rank == 0 and cfg.logger_name == "wandb" and hasattr(fabric.logger, "experiment"):
+         if fabric.logger.experiment.id != state["wandb_run_id"]:
+@@ -585,6 +591,31 @@ def validate(
+             labels = labels.to(fabric.device, non_blocking=True)
+ 
+             mask, positions = get_attention_mask(input_ids, tokenizer, cfg.cache_attn, cfg.doc_block_attn)
++            if cfg.training_objective == "mdm":
++                # fixed per-iteration seeds -> low-variance, comparable val ELBO across evals
++                ignore_index = model.objective["ignore_index"]
++                mask_id = cfg.mdm_mask_token_id if cfg.mdm_mask_token_id is not None \
++                    else model.config.vocab_size - 1
++                gen = torch.Generator(device=input_ids.device)
++                gen.manual_seed(97531 + k)
++                noisy, targets, p_mask = mdm_forward_process(
++                    input_ids, mask_id, cfg.mdm_eps, ignore_index, generator=gen)
++                with autocast_ctx:
++                    outputs = model(noisy, position_ids=positions, attention_mask=mask, return_logits=True)
++                losses[k] = mdm_loss(outputs["logits"], targets, p_mask, ignore_index)
++                continue
++            if cfg.training_objective == "uniform":
++                # fixed per-iteration seeds -> low-variance, comparable val ELBO
++                gen = torch.Generator(device=input_ids.device)
++                gen.manual_seed(97531 + k)
++                noisy, targets, t = uniform_forward_process(
++                    input_ids, model.config.vocab_size, cfg.uniform_eps_lo,
++                    cfg.uniform_eps_hi, generator=gen)
++                with autocast_ctx:
++                    outputs = model(noisy, position_ids=positions, attention_mask=mask,
++                                    return_logits=True, diffusion_t=t)
++                losses[k] = uniform_loss(outputs["logits"], noisy, targets, t, model.config.vocab_size)
++                continue
+             with autocast_ctx:
+                 outputs = model(
+                     input_ids, position_ids=positions, attention_mask=mask, return_logits=True
+@@ -606,6 +637,38 @@ def validate(
+ 
+                 mask, positions = get_attention_mask(input_ids, tokenizer, cfg.cache_attn, cfg.doc_block_attn)
+                 rec_steps = torch.as_tensor([depth, 0])
++                if cfg.training_objective == "mdm":
++                    # looped MDM: ELBO at this recurrence depth (fixed per-iteration
++                    # seeds -> the SAME mask pattern across depths, so the depth curve
++                    # is a clean like-for-like comparison)
++                    ignore_index = model.objective["ignore_index"]
++                    mask_id = cfg.mdm_mask_token_id if cfg.mdm_mask_token_id is not None \
++                        else model.config.vocab_size - 1
++                    gen = torch.Generator(device=input_ids.device)
++                    gen.manual_seed(97531 + k)
++                    noisy, targets, p_mask = mdm_forward_process(
++                        input_ids, mask_id, cfg.mdm_eps, ignore_index, generator=gen)
++                    with autocast_ctx:
++                        outputs = model(noisy, position_ids=positions, attention_mask=mask,
++                                        return_logits=True, num_steps_pair=rec_steps)
++                    losses[k, idx] = mdm_loss(outputs["logits"], targets, p_mask, ignore_index)
++                    continue
++                if cfg.training_objective == "uniform":
++                    # looped uniform: ELBO at this recurrence depth. Fixed per-iteration
++                    # seeds -> the SAME corruption AND the same t across depths, so the
++                    # depth curve is a clean like-for-like comparison.
++                    gen = torch.Generator(device=input_ids.device)
++                    gen.manual_seed(97531 + k)
++                    noisy, targets, t = uniform_forward_process(
++                        input_ids, model.config.vocab_size, cfg.uniform_eps_lo,
++                        cfg.uniform_eps_hi, generator=gen)
++                    with autocast_ctx:
++                        outputs = model(noisy, position_ids=positions, attention_mask=mask,
++                                        return_logits=True, num_steps_pair=rec_steps,
++                                        diffusion_t=t)
++                    losses[k, idx] = uniform_loss(outputs["logits"], noisy, targets, t,
++                                                  model.config.vocab_size)
++                    continue
+                 with autocast_ctx:
+                     outputs = model(
+                         input_ids, position_ids=positions, attention_mask=mask, return_logits=True, num_steps_pair=rec_steps
+@@ -628,6 +691,31 @@ def validate(
+     return metrics
+ 
+ 
++def mdm_forward_process(x0, mask_token_id, eps, ignore_index, generator=None):
++    """Absorbing-state forward process (SMDM/LLaDA): per-sequence t ~ U(0,1),
++    p_mask = (1-eps)*t + eps, i.i.d. masking. Returns (noisy, targets, p_mask);
++    targets carry the clean token at masked positions and ignore_index elsewhere.
++    x0 is the UNSHIFTED block (the collator's input_ids view) — the MDM predicts
++    tokens at their own positions."""
++    b, l = x0.shape
++    t = torch.rand(b, device=x0.device, generator=generator)
++    p_mask = (1 - eps) * t + eps
++    masked = torch.rand(b, l, device=x0.device, generator=generator) < p_mask[:, None]
++    noisy = torch.where(masked, torch.full_like(x0, mask_token_id), x0)
++    targets = torch.where(masked, x0, torch.full_like(x0, ignore_index))
++    return noisy, targets, p_mask
++
++
++def mdm_loss(logits, targets, p_mask, ignore_index):
++    """1/p_mask-weighted CE on masked positions, normalized by ALL positions
++    (unbiased per-token ELBO, directly comparable to AR NLL/token)."""
++    b, l = targets.shape
++    ce = torch.nn.functional.cross_entropy(
++        logits.view(-1, logits.size(-1)), targets.view(-1),
++        ignore_index=ignore_index, reduction="none").view(b, l)
++    return (ce / p_mask[:, None]).sum() / (b * l)
++
++
+ def train_step(input_ids, labels, fabric, state, running_loss, running_ppl, cfg):
+     model = state["model"]
+     optimizer = state["optimizer"]
+@@ -659,13 +747,31 @@ def train_step(input_ids, labels, fabric, state, running_loss, running_ppl, cfg)
+         if state["microbatch_step"] == 1:
+             fabric.print(f"{time.ctime()[:-5]}: About to run first forward pass (this may take 10-30 min if compiling)...")
+         with fabric.no_backward_sync(model, enabled=state["is_accumulating"]):
+-            outputs = model(input_ids, position_ids=positions, labels=labels, attention_mask=mask)
++            if cfg.training_objective == "mdm":
++                ignore_index = model.objective["ignore_index"]
++                mask_id = cfg.mdm_mask_token_id if cfg.mdm_mask_token_id is not None \
++                    else model.config.vocab_size - 1
++                noisy, targets, p_mask = mdm_forward_process(
++                    input_ids, mask_id, cfg.mdm_eps, ignore_index)
++                outputs = model(noisy, position_ids=positions, attention_mask=mask, return_logits=True)
++                loss = mdm_loss(outputs["logits"], targets, p_mask, ignore_index)
++                log_ppl = loss  # ELBO per token; exp() = ELBO-PPL upper bound
++            elif cfg.training_objective == "uniform":
++                noisy, targets, t = uniform_forward_process(
++                    input_ids, model.config.vocab_size, cfg.uniform_eps_lo, cfg.uniform_eps_hi)
++                outputs = model(noisy, position_ids=positions, attention_mask=mask,
++                                return_logits=True, diffusion_t=t)
++                loss = uniform_loss(outputs["logits"], noisy, targets, t, model.config.vocab_size)
++                log_ppl = loss  # ELBO per token; exp() = ELBO-PPL upper bound
++            else:
++                outputs = model(input_ids, position_ids=positions, labels=labels, attention_mask=mask)
++                loss, log_ppl = outputs["loss"], outputs["log_ppl"]
+             if state["microbatch_step"] == 1:
+                 fabric.print(f"{time.ctime()[:-5]}: First forward pass complete, starting backward...")
+-            fabric.backward(outputs["loss"] / cfg.gradient_accumulation_steps, model=model)
++            fabric.backward(loss / cfg.gradient_accumulation_steps, model=model)
+             if state["microbatch_step"] == 1:
+                 fabric.print(f"{time.ctime()[:-5]}: First backward pass complete!")
+-            return outputs["loss"].detach(), outputs["log_ppl"].detach()
++            return loss.detach(), log_ppl.detach()
+ 
+     loss, log_ppl = tightly_scoped_fwd_bwd(model, input_ids, positions, labels, mask)
+     metrics["mbs_loss"] = loss
+@@ -981,6 +1087,7 @@ def create_dataloader(
+     cfg: CLISettings,
+     tokenizer: Tokenizer,
+     stateful: bool = True,
++    file_shuffle_seed: Optional[int] = None,  # 2026-10-17 train_file_partition (train loader only)
+ ) -> tuple[StatefulDataLoader | DataLoader, Optional[DataSchedulerTracker], Optional[BestFitPackingCollator]]:
+     global_data_dir = data_dir
+     datasets = []
+@@ -999,8 +1106,7 @@ def create_dataloader(
+                 repetitions=curr_config.repetitions,  # repeat the dataset a number of times
+             )
+         elif "pqds" in curr_config.type:
+-            ParquetImpl = ParquetStreamPure if curr_config.type == "pqds-pure" else ParquetStream
+-            dataset = ParquetImpl(
++            pqds_kwargs = dict(
+                 dataset_folder_path=curr_config.data_dir if curr_config.data_dir is not None else global_data_dir,
+                 seed=seed,
+                 shuffle=cfg.shuffle_blocks,
+@@ -1015,6 +1121,14 @@ def create_dataloader(
+                 stateful=stateful,
+                 tokenizer=tokenizer,  # Pass tokenizer for raw text tokenization
+             )
++            if file_shuffle_seed is not None:
++                assert curr_config.type == "pqds-pure", "train_file_partition is implemented for pqds-pure only"
++                pqds_kwargs["file_shuffle_seed"] = file_shuffle_seed
++            if cfg.concat_pack and curr_config.type == "pqds-pure":
++                dataset = PackedParquetStream(pack_length=cfg.loader_block_size, **pqds_kwargs)
++            else:
++                ParquetImpl = ParquetStreamPure if curr_config.type == "pqds-pure" else ParquetStream
++                dataset = ParquetImpl(**pqds_kwargs)
+         elif curr_config.type == "rngds":  # debug option
+             dataset = RandomTokensDataset(seed=seed, vocab_size=tokenizer.vocab_size, block_size=block_size)
+         else:
+@@ -1032,7 +1146,10 @@ def create_dataloader(
+         data_scheduler_tracker = None
+ 
+     packing_collator = None
+-    if cfg.pack_sequences:
++    if cfg.concat_pack:
++        from recpre.data_loading_utils import packed_concat_collate
++        parametrized_collate_fn = packed_concat_collate  # rows already packed by the dataset
++    elif cfg.pack_sequences:
+         # Use BOS-aligned best-fit packing (nanochat-style) for 100% utilization
+         packing_collator = BestFitPackingCollator(
+             tokenizer=tokenizer,
+@@ -1090,6 +1207,7 @@ def create_dataloaders(
+         seed=seed,
+         cfg=cfg,
+         tokenizer=tokenizer,
++        file_shuffle_seed=(cfg.seed if cfg.train_file_partition else None),
+     )
+     val_dataloader, _, _ = (
+         create_dataloader(
