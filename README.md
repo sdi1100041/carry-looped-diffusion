@@ -3,6 +3,9 @@
 Code to load, sample from, and evaluate the four 1.3B models released at
 [`carry-looped-diffusion`](https://huggingface.co/carry-looped-diffusion) on the Hugging Face Hub.
 
+Paper: **[Don't Restart the Loop: Carrying State in Looped Diffusion Language Models](https://arxiv.org/abs/2612.24815)**
+(arXiv:2612.24815).
+
 | model | what it is |
 |---|---|
 | [`mdm-1.3b-mix2-packed`](https://huggingface.co/carry-looped-diffusion/mdm-1.3b-mix2-packed) | non-looped masked diffusion LM, 24 flat layers |
@@ -154,6 +157,18 @@ quietly building a different architecture.
   anneal corpus adds OpenMathInstruct-2 (**CC-BY-4.0**, attribution required). We redistribute
   none of it; the recipes are described on the model cards.
 - **Our training run configs** for these four models are not in this first release.
+
+## Citation
+
+```bibtex
+@article{angelis2026carry,
+  title   = {{Don't Restart the Loop: Carrying State in Looped Diffusion Language Models}},
+  author  = {Angelis, Emmanouil and H{\"o}ppe, Tobias and Pauline, Vincent and
+             Nadimpalli, Kalyan Varma and Bauer, Stefan},
+  journal = {arXiv preprint arXiv:2612.24815},
+  year    = {2026}
+}
+```
 
 ## License
 
